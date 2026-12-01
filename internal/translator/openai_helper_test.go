@@ -1715,23 +1715,67 @@ func TestAnthropicMessagesToOpenAI_MidConversationSystem(t *testing.T) {
 		require.NotNil(t, parts[2].OfImageURL)
 	})
 
-	t.Run("flushed as its own user message before an assistant message", func(t *testing.T) {
+	t.Run("appended to the preceding user message before an assistant message", func(t *testing.T) {
 		msgs := anthropicMessagesToOpenAI(&anthropic.MessagesRequest{Messages: []anthropic.MessageParam{
 			userText("Hi"), midConversationSystem("CTX"), searchToolUse(),
 		}})
-		require.Len(t, msgs, 3)
-		require.NotNil(t, msgs[1].OfUser)
-		assert.Equal(t, reminder, msgs[1].OfUser.Content.Value)
-		require.NotNil(t, msgs[2].OfAssistant)
+		require.Len(t, msgs, 2)
+		require.NotNil(t, msgs[0].OfUser)
+		assert.Equal(t, "Hi\n\n"+reminder, msgs[0].OfUser.Content.Value)
+		require.NotNil(t, msgs[1].OfAssistant)
 	})
 
-	t.Run("flushed as its own user message at the end", func(t *testing.T) {
+	t.Run("appended to the preceding user message at the end", func(t *testing.T) {
 		msgs := anthropicMessagesToOpenAI(&anthropic.MessagesRequest{Messages: []anthropic.MessageParam{
 			userText("Hi"), {Role: "system", Content: anthropic.MessageContent{Text: "CTX"}},
 		}})
-		require.Len(t, msgs, 2)
+		require.Len(t, msgs, 1)
+		require.NotNil(t, msgs[0].OfUser)
+		assert.Equal(t, "Hi\n\n"+reminder, msgs[0].OfUser.Content.Value)
+	})
+
+	t.Run("appended as a text part to a preceding user message with images", func(t *testing.T) {
+		withImage := anthropic.MessageParam{
+			Role: anthropic.MessageRoleUser,
+			Content: anthropic.MessageContent{Array: []anthropic.ContentBlockParam{
+				{Text: &anthropic.TextBlockParam{Type: "text", Text: "Describe"}},
+				{Image: &anthropic.ImageBlockParam{Type: "image", Source: anthropic.ImageSource{
+					URL: &anthropic.URLImageSource{Type: "url", URL: "https://example.com/cat.png"},
+				}}},
+			}},
+		}
+		msgs := anthropicMessagesToOpenAI(&anthropic.MessagesRequest{Messages: []anthropic.MessageParam{
+			withImage, midConversationSystem("CTX"),
+		}})
+		require.Len(t, msgs, 1)
+		parts, ok := msgs[0].OfUser.Content.Value.([]openai.ChatCompletionContentPartUserUnionParam)
+		require.True(t, ok, "expected structured content parts, got %T", msgs[0].OfUser.Content.Value)
+		require.Len(t, parts, 3)
+		assert.Equal(t, "Describe", parts[0].OfText.Text)
+		require.NotNil(t, parts[1].OfImageURL)
+		assert.Equal(t, reminder, parts[2].OfText.Text)
+	})
+
+	t.Run("its own user message after tool messages", func(t *testing.T) {
+		msgs := anthropicMessagesToOpenAI(&anthropic.MessagesRequest{Messages: []anthropic.MessageParam{
+			userText("Hi"), searchToolUse(), searchToolResult(), midConversationSystem("CTX"),
+		}})
+		require.Len(t, msgs, 4)
+		require.NotNil(t, msgs[2].OfTool)
+		require.NotNil(t, msgs[3].OfUser)
+		assert.Equal(t, reminder, msgs[3].OfUser.Content.Value)
+	})
+
+	t.Run("its own user message when nothing precedes it", func(t *testing.T) {
+		msgs := anthropicMessagesToOpenAI(&anthropic.MessagesRequest{
+			System:   &anthropic.SystemPrompt{Text: "You are a test agent."},
+			Messages: []anthropic.MessageParam{midConversationSystem("CTX"), searchToolUse()},
+		})
+		require.Len(t, msgs, 3)
+		require.NotNil(t, msgs[0].OfSystem)
 		require.NotNil(t, msgs[1].OfUser)
 		assert.Equal(t, reminder, msgs[1].OfUser.Content.Value)
+		require.NotNil(t, msgs[2].OfAssistant)
 	})
 
 	t.Run("consecutive system messages each keep their reminder", func(t *testing.T) {
@@ -1758,6 +1802,46 @@ func TestAnthropicMessagesToOpenAI_MidConversationSystem(t *testing.T) {
 		prefixJSON, err := json.Marshal(extendedMsgs[:len(baseMsgs)])
 		require.NoError(t, err)
 		assert.JSONEq(t, string(baseJSON), string(prefixJSON))
+	})
+
+	// Claude Code's own shape: the system entry follows the first user message on every
+	// request, as a text block carrying cache_control on the first request and as a
+	// plain string on every later one.
+	t.Run("Claude Code turns keep their prefix and alternate", func(t *testing.T) {
+		system := &anthropic.SystemPrompt{Text: "You are a test agent."}
+		ask := anthropic.MessageParam{
+			Role: anthropic.MessageRoleUser,
+			Content: anthropic.MessageContent{Array: []anthropic.ContentBlockParam{
+				{Text: &anthropic.TextBlockParam{Type: "text", Text: "<system-reminder>\nATTRIBUTION\n</system-reminder>"}},
+				{Text: &anthropic.TextBlockParam{Type: "text", Text: "Look up the kimi deployment."}},
+			}},
+		}
+		firstSystem := anthropic.MessageParam{
+			Role: "system",
+			Content: anthropic.MessageContent{Array: []anthropic.ContentBlockParam{
+				{Text: &anthropic.TextBlockParam{Type: "text", Text: "CTX", CacheControl: &anthropic.CacheControl{Ephemeral: &anthropic.CacheControlEphemeral{Type: "ephemeral"}}}},
+			}},
+		}
+		laterSystem := anthropic.MessageParam{Role: "system", Content: anthropic.MessageContent{Text: "CTX"}}
+
+		firstMsgs := anthropicMessagesToOpenAI(&anthropic.MessagesRequest{System: system, Messages: []anthropic.MessageParam{ask, firstSystem}})
+		nextMsgs := anthropicMessagesToOpenAI(&anthropic.MessagesRequest{System: system, Messages: []anthropic.MessageParam{
+			ask, laterSystem, searchToolUse(), searchToolResult(),
+		}})
+		require.Greater(t, len(nextMsgs), len(firstMsgs))
+
+		firstJSON, err := json.Marshal(firstMsgs)
+		require.NoError(t, err)
+		prefixJSON, err := json.Marshal(nextMsgs[:len(firstMsgs)])
+		require.NoError(t, err)
+		assert.JSONEq(t, string(firstJSON), string(prefixJSON))
+
+		for _, msgs := range [][]openai.ChatCompletionMessageParamUnion{firstMsgs, nextMsgs} {
+			for i := 1; i < len(msgs); i++ {
+				assert.False(t, msgs[i-1].OfUser != nil && msgs[i].OfUser != nil,
+					"user messages %d and %d are consecutive", i-1, i)
+			}
+		}
 	})
 }
 

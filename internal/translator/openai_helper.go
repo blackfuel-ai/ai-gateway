@@ -146,12 +146,14 @@ func anthropicMessagesToOpenAI(body *anthropic.MessagesRequest) []openai.ChatCom
 
 	// A role "system" entry inside messages carries context a client adds mid-session:
 	// Claude Code sends its deferred-tool list, MCP server instructions, skills list
-	// and the date there. It is rendered where it stands, as <system-reminder> text
-	// leading the next user message, never hoisted into the system prompt: hoisting
-	// would change the first message on every request that adds context and leave the
-	// backend prefix cache nothing to reuse. Keeping it inside a user turn also keeps
-	// the user/assistant alternation chat templates enforce. With no user message
-	// before the next assistant turn or the end, it becomes a user message of its own.
+	// and the date there, right after the first user message of every request. It is
+	// rendered where it stands, as <system-reminder> text, never hoisted into the
+	// system prompt: hoisting would change the first message on every request that
+	// adds context and leave the backend prefix cache nothing to reuse. The reminder
+	// leads the next user message; with no user message before the next assistant
+	// turn or the end, it closes the user message before it, and only after a tool
+	// message or at the head does it become a user message of its own. It therefore
+	// never puts two user messages side by side, which some chat templates refuse.
 	var reminder string
 	for _, msg := range body.Messages {
 		switch msg.Role {
@@ -159,7 +161,7 @@ func anthropicMessagesToOpenAI(body *anthropic.MessagesRequest) []openai.ChatCom
 			messages = appendAnthropicUserMessage(messages, msg, reminder)
 			reminder = ""
 		case anthropic.MessageRoleAssistant:
-			messages = appendReminderUserMessage(messages, reminder)
+			messages = flushReminder(messages, reminder)
 			reminder = ""
 			messages = appendAnthropicAssistantMessage(messages, msg)
 		case anthropicMessageRoleSystem:
@@ -167,7 +169,7 @@ func anthropicMessagesToOpenAI(body *anthropic.MessagesRequest) []openai.ChatCom
 		}
 	}
 
-	return appendReminderUserMessage(messages, reminder)
+	return flushReminder(messages, reminder)
 }
 
 // anthropicMessageRoleSystem is the role of a system entry inside messages.
@@ -193,10 +195,30 @@ func joinReminders(first, second string) string {
 	}
 }
 
-// appendReminderUserMessage emits a pending reminder as a user message of its own.
-func appendReminderUserMessage(messages []openai.ChatCompletionMessageParamUnion, reminder string) []openai.ChatCompletionMessageParamUnion {
+// flushReminder places a pending reminder that no user message follows. It closes
+// the last message when that is a user message, after a blank line or as a text part
+// of its own, so the reminder adds no user turn next to it and the bytes before it
+// stay as they were. After any other message it is a user message of its own.
+func flushReminder(messages []openai.ChatCompletionMessageParamUnion, reminder string) []openai.ChatCompletionMessageParamUnion {
 	if reminder == "" {
 		return messages
+	}
+	if n := len(messages); n > 0 && messages[n-1].OfUser != nil {
+		content := &messages[n-1].OfUser.Content
+		switch value := content.Value.(type) {
+		case string:
+			content.Value = value + "\n\n" + reminder
+			return messages
+		case []openai.ChatCompletionContentPartUserUnionParam:
+			value = append(value, openai.ChatCompletionContentPartUserUnionParam{
+				OfText: &openai.ChatCompletionContentPartTextParam{
+					Type: string(openai.ChatCompletionContentPartTextTypeText),
+					Text: reminder,
+				},
+			})
+			content.Value = value
+			return messages
+		}
 	}
 	return append(messages, openai.ChatCompletionMessageParamUnion{
 		OfUser: &openai.ChatCompletionUserMessageParam{
