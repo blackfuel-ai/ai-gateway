@@ -343,6 +343,17 @@ func TestContentBlockParam_UnmarshalJSON(t *testing.T) {
 			}},
 		},
 		{
+			name:    "tool result block with tool_reference content",
+			jsonStr: `{"type": "tool_result", "tool_use_id": "tu_123", "content": [{"type": "tool_reference", "tool_name": "zebra_lookup"}]}`,
+			want: ContentBlockParam{ToolResult: &ToolResultBlockParam{
+				Type:      "tool_result",
+				ToolUseID: "tu_123",
+				Content: &ToolResultContent{Array: []ToolResultContentItem{
+					{ToolReference: &ToolReferenceBlockParam{Type: "tool_reference", ToolName: "zebra_lookup"}},
+				}},
+			}},
+		},
+		{
 			name:    "server tool use block",
 			jsonStr: `{"type": "server_tool_use", "id": "stu_123", "name": "web_search", "input": {"query": "test"}}`,
 			want: ContentBlockParam{ServerToolUse: &ServerToolUseBlockParam{
@@ -2444,4 +2455,11 @@ func TestMessagesRequest_UnmarshalJSON_OutputConfig(t *testing.T) {
 	var noConfig MessagesRequest
 	require.NoError(t, json.Unmarshal([]byte(`{"model": "m", "max_tokens": 16, "messages": []}`), &noConfig))
 	require.Nil(t, noConfig.OutputConfig)
+}
+
+func TestToolResultContentItem_MarshalJSON_ToolReference(t *testing.T) {
+	item := ToolResultContentItem{ToolReference: &ToolReferenceBlockParam{Type: "tool_reference", ToolName: "zebra_lookup"}}
+	got, err := item.MarshalJSON()
+	require.NoError(t, err)
+	require.JSONEq(t, `{"type": "tool_reference", "tool_name": "zebra_lookup"}`, string(got))
 }

@@ -246,10 +246,21 @@ type (
 	// ToolResultContentItem is a single content block in a tool result array.
 	// https://platform.claude.com/docs/en/api/messages#tool_result_block_param
 	ToolResultContentItem struct {
-		Text         *TextBlockParam
-		Image        *ImageBlockParam
-		SearchResult *SearchResultBlockParam
-		Document     *DocumentBlockParam
+		Text          *TextBlockParam
+		Image         *ImageBlockParam
+		SearchResult  *SearchResultBlockParam
+		Document      *DocumentBlockParam
+		ToolReference *ToolReferenceBlockParam
+	}
+
+	// ToolReferenceBlockParam names a deferred tool that a tool search result loads.
+	// Claude Code's ToolSearch answers with these blocks only; the Anthropic API then
+	// exposes the named tools to the model.
+	// https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool
+	ToolReferenceBlockParam struct {
+		Type         string        `json:"type"` // Always "tool_reference".
+		ToolName     string        `json:"tool_name"`
+		CacheControl *CacheControl `json:"cache_control,omitempty"`
 	}
 
 	// ServerToolUseBlockParam represents a server tool use content block.
@@ -284,6 +295,7 @@ const (
 	contentBlockTypeToolResult          = "tool_result"
 	contentBlockTypeServerToolUse       = "server_tool_use"
 	contentBlockTypeWebSearchToolResult = "web_search_tool_result"
+	contentBlockTypeToolReference       = "tool_reference"
 )
 
 func (m *ContentBlockParam) UnmarshalJSON(data []byte) error {
@@ -447,6 +459,12 @@ func (item *ToolResultContentItem) UnmarshalJSON(data []byte) error {
 			return fmt.Errorf("failed to unmarshal document block in tool result: %w", err)
 		}
 		item.Document = &block
+	case contentBlockTypeToolReference:
+		var block ToolReferenceBlockParam
+		if err := json.Unmarshal(data, &block); err != nil {
+			return fmt.Errorf("failed to unmarshal tool reference block in tool result: %w", err)
+		}
+		item.ToolReference = &block
 	default:
 		// Ignore unknown types for forward compatibility.
 	}
@@ -465,6 +483,9 @@ func (item ToolResultContentItem) MarshalJSON() ([]byte, error) {
 	}
 	if item.Document != nil {
 		return json.Marshal(item.Document)
+	}
+	if item.ToolReference != nil {
+		return json.Marshal(item.ToolReference)
 	}
 	return nil, fmt.Errorf("tool result content item must have a defined type")
 }

@@ -144,16 +144,66 @@ func anthropicMessagesToOpenAI(body *anthropic.MessagesRequest) []openai.ChatCom
 		}
 	}
 
+	// A role "system" entry inside messages carries context a client adds mid-session:
+	// Claude Code sends its deferred-tool list, MCP server instructions, skills list
+	// and the date there. It is rendered where it stands, as <system-reminder> text
+	// leading the next user message, never hoisted into the system prompt: hoisting
+	// would change the first message on every request that adds context and leave the
+	// backend prefix cache nothing to reuse. Keeping it inside a user turn also keeps
+	// the user/assistant alternation chat templates enforce. With no user message
+	// before the next assistant turn or the end, it becomes a user message of its own.
+	var reminder string
 	for _, msg := range body.Messages {
 		switch msg.Role {
 		case anthropic.MessageRoleUser:
-			messages = appendAnthropicUserMessage(messages, msg)
+			messages = appendAnthropicUserMessage(messages, msg, reminder)
+			reminder = ""
 		case anthropic.MessageRoleAssistant:
+			messages = appendReminderUserMessage(messages, reminder)
+			reminder = ""
 			messages = appendAnthropicAssistantMessage(messages, msg)
+		case anthropicMessageRoleSystem:
+			reminder = joinReminders(reminder, systemReminder(anthropicContentToText(msg.Content)))
 		}
 	}
 
-	return messages
+	return appendReminderUserMessage(messages, reminder)
+}
+
+// anthropicMessageRoleSystem is the role of a system entry inside messages.
+const anthropicMessageRoleSystem anthropic.MessageRole = "system"
+
+// systemReminder wraps mid-conversation system text the way Claude Code itself
+// renders it inside a user turn. Empty text gives an empty reminder.
+func systemReminder(text string) string {
+	if text == "" {
+		return ""
+	}
+	return "<system-reminder>\n" + text + "\n</system-reminder>"
+}
+
+func joinReminders(first, second string) string {
+	switch {
+	case first == "":
+		return second
+	case second == "":
+		return first
+	default:
+		return first + "\n" + second
+	}
+}
+
+// appendReminderUserMessage emits a pending reminder as a user message of its own.
+func appendReminderUserMessage(messages []openai.ChatCompletionMessageParamUnion, reminder string) []openai.ChatCompletionMessageParamUnion {
+	if reminder == "" {
+		return messages
+	}
+	return append(messages, openai.ChatCompletionMessageParamUnion{
+		OfUser: &openai.ChatCompletionUserMessageParam{
+			Content: openai.StringOrUserRoleContentUnion{Value: reminder},
+			Role:    openai.ChatMessageRoleUser,
+		},
+	})
 }
 
 // appendAnthropicAssistantMessage converts an Anthropic assistant message to OpenAI format.
@@ -213,8 +263,10 @@ func appendAnthropicAssistantMessage(messages []openai.ChatCompletionMessagePara
 // appendAnthropicUserMessage converts an Anthropic user message to OpenAI format.
 // It splits tool_result blocks into separate OpenAI tool-role messages and keeps
 // text and image content as a user message. When image blocks are present,
-// structured content parts are used instead of plain string content.
-func appendAnthropicUserMessage(messages []openai.ChatCompletionMessageParamUnion, msg anthropic.MessageParam) []openai.ChatCompletionMessageParamUnion {
+// structured content parts are used instead of plain string content. A non-empty
+// reminder leads the user message's text, or is its whole text when the message
+// carries only tool results.
+func appendAnthropicUserMessage(messages []openai.ChatCompletionMessageParamUnion, msg anthropic.MessageParam, reminder string) []openai.ChatCompletionMessageParamUnion {
 	// Emit tool-role messages for each tool_result block first, since OpenAI
 	// expects tool results to immediately follow the assistant message that
 	// generated the tool calls.
@@ -235,6 +287,14 @@ func appendAnthropicUserMessage(messages []openai.ChatCompletionMessageParamUnio
 	// Build structured content parts in a single pass. If image blocks are present,
 	// use the structured array format; otherwise, fall back to plain string for compatibility.
 	var parts []openai.ChatCompletionContentPartUserUnionParam
+	if reminder != "" {
+		parts = append(parts, openai.ChatCompletionContentPartUserUnionParam{
+			OfText: &openai.ChatCompletionContentPartTextParam{
+				Type: string(openai.ChatCompletionContentPartTextTypeText),
+				Text: reminder,
+			},
+		})
+	}
 	hasImages := false
 	for _, block := range msg.Content.Array {
 		switch {
@@ -269,6 +329,13 @@ func appendAnthropicUserMessage(messages []openai.ChatCompletionMessageParamUnio
 		}
 	} else {
 		text := anthropicContentToText(msg.Content)
+		switch {
+		case reminder == "":
+		case text == "":
+			text = reminder
+		default:
+			text = reminder + "\n\n" + text
+		}
 		if text != "" {
 			messages = append(messages, openai.ChatCompletionMessageParamUnion{
 				OfUser: &openai.ChatCompletionUserMessageParam{
@@ -294,7 +361,10 @@ func anthropicImageSourceToURL(source anthropic.ImageSource) string {
 	}
 }
 
-// toolResultToText extracts text from a ToolResultBlockParam.
+// toolResultToText extracts text from a ToolResultBlockParam. Text items are joined
+// as given; each tool_reference item then adds a "Tool loaded: <name>" line, since a
+// tool search result made only of references would otherwise reach the model empty
+// and read as "no such tool".
 func toolResultToText(tr *anthropic.ToolResultBlockParam) string {
 	if tr.Content == nil {
 		return ""
@@ -307,6 +377,16 @@ func toolResultToText(tr *anthropic.ToolResultBlockParam) string {
 		if item.Text != nil {
 			sb.WriteString(item.Text.Text)
 		}
+	}
+	for _, item := range tr.Content.Array {
+		if item.ToolReference == nil {
+			continue
+		}
+		if sb.Len() > 0 {
+			sb.WriteByte('\n')
+		}
+		sb.WriteString("Tool loaded: ")
+		sb.WriteString(item.ToolReference.ToolName)
 	}
 	return sb.String()
 }

@@ -1097,7 +1097,7 @@ func TestAppendAnthropicUserMessage_Base64Image(t *testing.T) {
 			},
 		},
 	}
-	msgs := appendAnthropicUserMessage(nil, msg)
+	msgs := appendAnthropicUserMessage(nil, msg, "")
 	// Should have 1 user message (no tool results)
 	require.Len(t, msgs, 1)
 	require.NotNil(t, msgs[0].OfUser)
@@ -1132,7 +1132,7 @@ func TestAppendAnthropicUserMessage_URLImage(t *testing.T) {
 			},
 		},
 	}
-	msgs := appendAnthropicUserMessage(nil, msg)
+	msgs := appendAnthropicUserMessage(nil, msg, "")
 	require.Len(t, msgs, 1)
 	require.NotNil(t, msgs[0].OfUser)
 
@@ -1149,7 +1149,7 @@ func TestAppendAnthropicUserMessage_TextOnly(t *testing.T) {
 		Role:    anthropic.MessageRoleUser,
 		Content: anthropic.MessageContent{Text: "Hello"},
 	}
-	msgs := appendAnthropicUserMessage(nil, msg)
+	msgs := appendAnthropicUserMessage(nil, msg, "")
 	require.Len(t, msgs, 1)
 	require.NotNil(t, msgs[0].OfUser)
 	assert.Equal(t, "Hello", msgs[0].OfUser.Content.Value)
@@ -1630,4 +1630,161 @@ func TestAnthropicToolsToOpenAI_SchemaBytesVerbatim(t *testing.T) {
 	require.NoError(t, err)
 	//nolint:testifylint // JSONEq is order-insensitive; byte equality is the property under test.
 	assert.Equal(t, schema, string(encoded))
+}
+
+// midConversationSystem builds a role "system" entry inside messages, the shape
+// Claude Code sends its deferred-tool list, MCP instructions and date in.
+func midConversationSystem(text string) anthropic.MessageParam {
+	return anthropic.MessageParam{
+		Role: "system",
+		Content: anthropic.MessageContent{Array: []anthropic.ContentBlockParam{
+			{Text: &anthropic.TextBlockParam{Type: "text", Text: text}},
+		}},
+	}
+}
+
+func searchToolUse() anthropic.MessageParam {
+	return anthropic.MessageParam{
+		Role: anthropic.MessageRoleAssistant,
+		Content: anthropic.MessageContent{Array: []anthropic.ContentBlockParam{
+			{ToolUse: &anthropic.ToolUseBlockParam{Type: "tool_use", ID: "tu_search", Name: "ToolSearch", Input: map[string]any{"query": "select:zebra_lookup"}}},
+		}},
+	}
+}
+
+func searchToolResult() anthropic.MessageParam {
+	return anthropic.MessageParam{
+		Role: anthropic.MessageRoleUser,
+		Content: anthropic.MessageContent{Array: []anthropic.ContentBlockParam{
+			{ToolResult: &anthropic.ToolResultBlockParam{
+				Type:      "tool_result",
+				ToolUseID: "tu_search",
+				Content: &anthropic.ToolResultContent{Array: []anthropic.ToolResultContentItem{
+					{ToolReference: &anthropic.ToolReferenceBlockParam{Type: "tool_reference", ToolName: "zebra_lookup"}},
+				}},
+			}},
+		}},
+	}
+}
+
+func userText(text string) anthropic.MessageParam {
+	return anthropic.MessageParam{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: text}}
+}
+
+func TestAnthropicMessagesToOpenAI_MidConversationSystem(t *testing.T) {
+	const reminder = "<system-reminder>\nCTX\n</system-reminder>"
+
+	t.Run("prepended to the next user message", func(t *testing.T) {
+		msgs := anthropicMessagesToOpenAI(&anthropic.MessagesRequest{Messages: []anthropic.MessageParam{
+			userText("Hi"), midConversationSystem("CTX"), userText("Next"),
+		}})
+		require.Len(t, msgs, 2)
+		require.NotNil(t, msgs[1].OfUser)
+		assert.Equal(t, reminder+"\n\nNext", msgs[1].OfUser.Content.Value)
+	})
+
+	t.Run("follows the tool messages of a tool-result-only user message", func(t *testing.T) {
+		msgs := anthropicMessagesToOpenAI(&anthropic.MessagesRequest{Messages: []anthropic.MessageParam{
+			userText("Hi"), searchToolUse(), midConversationSystem("CTX"), searchToolResult(),
+		}})
+		require.Len(t, msgs, 4)
+		require.NotNil(t, msgs[2].OfTool)
+		require.NotNil(t, msgs[3].OfUser)
+		assert.Equal(t, reminder, msgs[3].OfUser.Content.Value)
+	})
+
+	t.Run("leads the text of a user message with images", func(t *testing.T) {
+		withImage := anthropic.MessageParam{
+			Role: anthropic.MessageRoleUser,
+			Content: anthropic.MessageContent{Array: []anthropic.ContentBlockParam{
+				{Text: &anthropic.TextBlockParam{Type: "text", Text: "Describe"}},
+				{Image: &anthropic.ImageBlockParam{Type: "image", Source: anthropic.ImageSource{
+					URL: &anthropic.URLImageSource{Type: "url", URL: "https://example.com/cat.png"},
+				}}},
+			}},
+		}
+		msgs := anthropicMessagesToOpenAI(&anthropic.MessagesRequest{Messages: []anthropic.MessageParam{
+			midConversationSystem("CTX"), withImage,
+		}})
+		require.Len(t, msgs, 1)
+		parts, ok := msgs[0].OfUser.Content.Value.([]openai.ChatCompletionContentPartUserUnionParam)
+		require.True(t, ok, "expected structured content parts, got %T", msgs[0].OfUser.Content.Value)
+		require.Len(t, parts, 3)
+		assert.Equal(t, reminder, parts[0].OfText.Text)
+		assert.Equal(t, "Describe", parts[1].OfText.Text)
+		require.NotNil(t, parts[2].OfImageURL)
+	})
+
+	t.Run("flushed as its own user message before an assistant message", func(t *testing.T) {
+		msgs := anthropicMessagesToOpenAI(&anthropic.MessagesRequest{Messages: []anthropic.MessageParam{
+			userText("Hi"), midConversationSystem("CTX"), searchToolUse(),
+		}})
+		require.Len(t, msgs, 3)
+		require.NotNil(t, msgs[1].OfUser)
+		assert.Equal(t, reminder, msgs[1].OfUser.Content.Value)
+		require.NotNil(t, msgs[2].OfAssistant)
+	})
+
+	t.Run("flushed as its own user message at the end", func(t *testing.T) {
+		msgs := anthropicMessagesToOpenAI(&anthropic.MessagesRequest{Messages: []anthropic.MessageParam{
+			userText("Hi"), {Role: "system", Content: anthropic.MessageContent{Text: "CTX"}},
+		}})
+		require.Len(t, msgs, 2)
+		require.NotNil(t, msgs[1].OfUser)
+		assert.Equal(t, reminder, msgs[1].OfUser.Content.Value)
+	})
+
+	t.Run("consecutive system messages each keep their reminder", func(t *testing.T) {
+		msgs := anthropicMessagesToOpenAI(&anthropic.MessagesRequest{Messages: []anthropic.MessageParam{
+			midConversationSystem("CTX"), midConversationSystem("MORE"), userText("Next"),
+		}})
+		require.Len(t, msgs, 1)
+		assert.Equal(t,
+			reminder+"\n<system-reminder>\nMORE\n</system-reminder>\n\nNext",
+			msgs[0].OfUser.Content.Value)
+	})
+
+	t.Run("leaves every earlier message unchanged", func(t *testing.T) {
+		system := &anthropic.SystemPrompt{Text: "You are a test agent."}
+		base := []anthropic.MessageParam{userText("Hi"), searchToolUse(), searchToolResult()}
+		extended := append(append([]anthropic.MessageParam{}, base...), midConversationSystem("CTX"), userText("Next"))
+
+		baseMsgs := anthropicMessagesToOpenAI(&anthropic.MessagesRequest{System: system, Messages: base})
+		extendedMsgs := anthropicMessagesToOpenAI(&anthropic.MessagesRequest{System: system, Messages: extended})
+		require.Greater(t, len(extendedMsgs), len(baseMsgs))
+
+		baseJSON, err := json.Marshal(baseMsgs)
+		require.NoError(t, err)
+		prefixJSON, err := json.Marshal(extendedMsgs[:len(baseMsgs)])
+		require.NoError(t, err)
+		assert.JSONEq(t, string(baseJSON), string(prefixJSON))
+	})
+}
+
+func TestToolResultToText(t *testing.T) {
+	text := func(s string) anthropic.ToolResultContentItem {
+		return anthropic.ToolResultContentItem{Text: &anthropic.TextBlockParam{Type: "text", Text: s}}
+	}
+	ref := func(name string) anthropic.ToolResultContentItem {
+		return anthropic.ToolResultContentItem{ToolReference: &anthropic.ToolReferenceBlockParam{Type: "tool_reference", ToolName: name}}
+	}
+	tests := []struct {
+		name  string
+		items []anthropic.ToolResultContentItem
+		want  string
+	}{
+		{name: "tool_reference names the loaded tool", items: []anthropic.ToolResultContentItem{ref("zebra_lookup")}, want: "Tool loaded: zebra_lookup"},
+		{name: "one line per tool_reference", items: []anthropic.ToolResultContentItem{ref("a"), ref("b")}, want: "Tool loaded: a\nTool loaded: b"},
+		{name: "tool_reference after text", items: []anthropic.ToolResultContentItem{text("found"), ref("zebra_lookup")}, want: "found\nTool loaded: zebra_lookup"},
+		{name: "text items keep their bytes", items: []anthropic.ToolResultContentItem{text("a"), text("b")}, want: "ab"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := toolResultToText(&anthropic.ToolResultBlockParam{
+				Type: "tool_result", ToolUseID: "tu_1",
+				Content: &anthropic.ToolResultContent{Array: tt.items},
+			})
+			assert.Equal(t, tt.want, got)
+		})
+	}
 }
