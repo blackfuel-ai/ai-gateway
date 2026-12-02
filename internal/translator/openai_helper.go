@@ -12,6 +12,8 @@ import (
 	"regexp"
 	"strings"
 
+	"k8s.io/utils/ptr"
+
 	"github.com/envoyproxy/ai-gateway/internal/apischema/anthropic"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
@@ -154,11 +156,12 @@ func anthropicMessagesToOpenAI(body *anthropic.MessagesRequest) []openai.ChatCom
 	// turn or the end, it closes the user message before it, and only after a tool
 	// message or at the head does it become a user message of its own. It therefore
 	// never puts two user messages side by side, which some chat templates refuse.
+	deferred := deferredAnthropicTools(body.Tools)
 	var reminder string
 	for _, msg := range body.Messages {
 		switch msg.Role {
 		case anthropic.MessageRoleUser:
-			messages = appendAnthropicUserMessage(messages, msg, reminder)
+			messages = appendAnthropicUserMessage(messages, msg, reminder, deferred)
 			reminder = ""
 		case anthropic.MessageRoleAssistant:
 			messages = flushReminder(messages, reminder)
@@ -287,8 +290,9 @@ func appendAnthropicAssistantMessage(messages []openai.ChatCompletionMessagePara
 // text and image content as a user message. When image blocks are present,
 // structured content parts are used instead of plain string content. A non-empty
 // reminder leads the user message's text, or is its whole text when the message
-// carries only tool results.
-func appendAnthropicUserMessage(messages []openai.ChatCompletionMessageParamUnion, msg anthropic.MessageParam, reminder string) []openai.ChatCompletionMessageParamUnion {
+// carries only tool results. deferred holds the request's deferred tools, which a
+// tool search result loads by reference.
+func appendAnthropicUserMessage(messages []openai.ChatCompletionMessageParamUnion, msg anthropic.MessageParam, reminder string, deferred map[string]*anthropic.Tool) []openai.ChatCompletionMessageParamUnion {
 	// Emit tool-role messages for each tool_result block first, since OpenAI
 	// expects tool results to immediately follow the assistant message that
 	// generated the tool calls.
@@ -296,7 +300,7 @@ func appendAnthropicUserMessage(messages []openai.ChatCompletionMessageParamUnio
 		if block.ToolResult == nil {
 			continue
 		}
-		content := toolResultToText(block.ToolResult)
+		content := toolResultToText(block.ToolResult, deferred)
 		messages = append(messages, openai.ChatCompletionMessageParamUnion{
 			OfTool: &openai.ChatCompletionToolMessageParam{
 				Role:       openai.ChatMessageRoleTool,
@@ -384,10 +388,19 @@ func anthropicImageSourceToURL(source anthropic.ImageSource) string {
 }
 
 // toolResultToText extracts text from a ToolResultBlockParam. Text items are joined
-// as given; each tool_reference item then adds a "Tool loaded: <name>" line, since a
-// tool search result made only of references would otherwise reach the model empty
-// and read as "no such tool".
-func toolResultToText(tr *anthropic.ToolResultBlockParam) string {
+// as given. A tool search result is made of tool_reference items, which carry no
+// text and would reach the model empty, reading as "no such tool". Each one adds:
+//
+//   - for a deferred tool of the request, the tool's definition, one JSON line per
+//     tool inside a single <tools> block that closes the text: the model learns the
+//     tool where the search loaded it, since a chat template that honours
+//     defer_loading shows it nowhere else;
+//   - for any other name, a "Tool loaded: <name>" line: the model already has that
+//     definition from the tool list, or the request declares no such tool.
+//
+// A definition splices input_schema in as sent, so a tool result keeps its bytes
+// from one request to the next and the backend prefix cache keeps what follows it.
+func toolResultToText(tr *anthropic.ToolResultBlockParam, deferred map[string]*anthropic.Tool) string {
 	if tr.Content == nil {
 		return ""
 	}
@@ -400,8 +413,13 @@ func toolResultToText(tr *anthropic.ToolResultBlockParam) string {
 			sb.WriteString(item.Text.Text)
 		}
 	}
+	var loaded []*anthropic.Tool
 	for _, item := range tr.Content.Array {
 		if item.ToolReference == nil {
+			continue
+		}
+		if tool, ok := deferred[item.ToolReference.ToolName]; ok {
+			loaded = append(loaded, tool)
 			continue
 		}
 		if sb.Len() > 0 {
@@ -410,7 +428,59 @@ func toolResultToText(tr *anthropic.ToolResultBlockParam) string {
 		sb.WriteString("Tool loaded: ")
 		sb.WriteString(item.ToolReference.ToolName)
 	}
+	if len(loaded) == 0 {
+		return sb.String()
+	}
+	if sb.Len() > 0 {
+		sb.WriteByte('\n')
+	}
+	sb.WriteString("<tools>\n")
+	for _, tool := range loaded {
+		writeToolDefinition(&sb, tool)
+		sb.WriteByte('\n')
+	}
+	sb.WriteString("</tools>")
 	return sb.String()
+}
+
+// writeToolDefinition writes a tool as one JSON object with the keys of an OpenAI
+// function: name, description when the tool has one, and parameters holding
+// input_schema byte for byte.
+func writeToolDefinition(sb *strings.Builder, tool *anthropic.Tool) {
+	sb.WriteString(`{"name":`)
+	sb.Write(jsonString(tool.Name))
+	if tool.Description != "" {
+		sb.WriteString(`,"description":`)
+		sb.Write(jsonString(tool.Description))
+	}
+	if len(tool.InputSchema) > 0 {
+		sb.WriteString(`,"parameters":`)
+		sb.Write(tool.InputSchema)
+	}
+	sb.WriteByte('}')
+}
+
+// jsonString encodes s as a JSON string. Encoding a string cannot fail.
+func jsonString(s string) []byte {
+	encoded, _ := json.Marshal(s)
+	return encoded
+}
+
+// deferredAnthropicTools indexes by name the custom tools a request sends with
+// defer_loading set, the ones a tool_reference block loads.
+func deferredAnthropicTools(tools []anthropic.ToolUnion) map[string]*anthropic.Tool {
+	var deferred map[string]*anthropic.Tool
+	for i := range tools {
+		tool := tools[i].Tool
+		if tool == nil || !ptr.Deref(tool.DeferLoading, false) {
+			continue
+		}
+		if deferred == nil {
+			deferred = make(map[string]*anthropic.Tool)
+		}
+		deferred[tool.Name] = tool
+	}
+	return deferred
 }
 
 // billingHeaderRe matches the x-anthropic-billing-header line that Claude Code
@@ -453,11 +523,17 @@ func anthropicContentToText(content anthropic.MessageContent) string {
 // templates render the tool declarations near the head of the prompt - Kimi K2's
 // published template emits them as a tool_declare block ahead of the system
 // message and every conversation message - so the tools array is the head of the
-// cacheable prefix. Clients append newly loaded tools to the end, which is already
-// optimal: every tool sent before keeps its position and only the tail has to be
-// re-prefilled. Sorting or otherwise normalising the array would insert new tools
-// into the middle and collapse the common prefix on every tool-load event.
-// TestAnthropicToolsToOpenAI_PreservesGivenOrder guards this.
+// cacheable prefix, and sorting or otherwise normalising it would move tools the
+// backend has already cached. TestAnthropicToolsToOpenAI_PreservesGivenOrder
+// guards this.
+//
+// A tool sent with defer_loading keeps the flag. Claude Code adds every tool a tool
+// search loads to the array that way and re-sorts its deferred tools as it does, so
+// the array changes on each load. A chat template that honours the flag, as those
+// of GLM-5.2 and GLM-5.3 do, leaves these tools out of the declarations it renders,
+// and the head of the prompt keeps its bytes; the backend still receives the whole
+// array, which its tool-call parser and grammar read. toolResultToText gives the
+// model the definition at the point of the conversation where the search loaded it.
 //
 // InputSchema is a RawMessage sub-slice of the original request body, spliced back
 // out verbatim, so the request we emit is byte-identical between turns. The
@@ -477,14 +553,15 @@ func anthropicToolsToOpenAI(tools []anthropic.ToolUnion) []openai.Tool {
 		if t.Tool == nil {
 			continue
 		}
-		result = append(result, openai.Tool{
-			Type: openai.ToolTypeFunction,
-			Function: &openai.FunctionDefinition{
-				Name:        t.Tool.Name,
-				Description: t.Tool.Description,
-				Parameters:  t.Tool.InputSchema,
-			},
-		})
+		function := &openai.FunctionDefinition{
+			Name:        t.Tool.Name,
+			Description: t.Tool.Description,
+			Parameters:  t.Tool.InputSchema,
+		}
+		if ptr.Deref(t.Tool.DeferLoading, false) {
+			function.DeferLoading = ptr.To(true)
+		}
+		result = append(result, openai.Tool{Type: openai.ToolTypeFunction, Function: function})
 	}
 	if len(result) == 0 {
 		return nil

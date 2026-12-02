@@ -1066,6 +1066,10 @@ type (
 		InputSchema  json.RawMessage `json:"input_schema"`
 		CacheControl *CacheControl   `json:"cache_control,omitempty"`
 		Description  string          `json:"description,omitempty"`
+		// DeferLoading keeps the tool out of the model's context until a tool search
+		// result names it in a tool_reference block.
+		// https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool
+		DeferLoading *bool `json:"defer_loading,omitempty"`
 	}
 
 	// BashTool represents the bash tool for computer use.

@@ -1354,6 +1354,10 @@ type FunctionDefinition struct {
 	// keeps buffering even when the legacy fine-grained-tool-streaming beta is active, which
 	// otherwise turns unset tools on.
 	EagerInputStreaming *bool `json:"eager_input_streaming,omitempty"` //nolint:tagliatelle //follow anthropic api
+	// DeferLoading marks a tool the model learns of from a tool search result, not
+	// from the tool list. vLLM hands it to the chat template, and a template that
+	// honours it leaves the tool out of the list it renders ahead of the conversation.
+	DeferLoading *bool `json:"defer_loading,omitempty"` //nolint:tagliatelle //follow vllm api
 	// Parameters is an object describing the function.
 	// You can pass json.RawMessage to describe the schema,
 	// or you can pass in a struct which serializes to the proper JSON schema.

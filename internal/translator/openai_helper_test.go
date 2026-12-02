@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"testing"
 
 	anthropicsdk "github.com/anthropics/anthropic-sdk-go"
@@ -399,6 +400,31 @@ func TestAnthropicToolsToOpenAI(t *testing.T) {
 		parameters, err := json.Marshal(result[0].Function.Parameters)
 		require.NoError(t, err)
 		require.JSONEq(t, inputSchema, string(parameters))
+	})
+
+	t.Run("defer_loading reaches the backend on the function", func(t *testing.T) {
+		var tool anthropic.ToolUnion
+		require.NoError(t, json.Unmarshal([]byte(`{"name":"zebra_lookup","input_schema":{"type":"object"},"defer_loading":true}`), &tool))
+
+		encoded, err := json.Marshal(anthropicToolsToOpenAI([]anthropic.ToolUnion{tool}))
+		require.NoError(t, err)
+		//nolint:testifylint // The wire bytes are the property under test.
+		assert.Equal(t, `[{"type":"function","function":{"name":"zebra_lookup","defer_loading":true,"parameters":{"type":"object"}}}]`, string(encoded))
+	})
+
+	t.Run("a tool that is not deferred carries no defer_loading", func(t *testing.T) {
+		for _, body := range []string{
+			`{"name":"Bash","input_schema":{"type":"object"}}`,
+			`{"name":"Bash","input_schema":{"type":"object"},"defer_loading":false}`,
+		} {
+			var tool anthropic.ToolUnion
+			require.NoError(t, json.Unmarshal([]byte(body), &tool))
+
+			encoded, err := json.Marshal(anthropicToolsToOpenAI([]anthropic.ToolUnion{tool}))
+			require.NoError(t, err)
+			//nolint:testifylint // The wire bytes are the property under test.
+			assert.Equal(t, `[{"type":"function","function":{"name":"Bash","parameters":{"type":"object"}}}]`, string(encoded))
+		}
 	})
 }
 
@@ -1097,7 +1123,7 @@ func TestAppendAnthropicUserMessage_Base64Image(t *testing.T) {
 			},
 		},
 	}
-	msgs := appendAnthropicUserMessage(nil, msg, "")
+	msgs := appendAnthropicUserMessage(nil, msg, "", nil)
 	// Should have 1 user message (no tool results)
 	require.Len(t, msgs, 1)
 	require.NotNil(t, msgs[0].OfUser)
@@ -1132,7 +1158,7 @@ func TestAppendAnthropicUserMessage_URLImage(t *testing.T) {
 			},
 		},
 	}
-	msgs := appendAnthropicUserMessage(nil, msg, "")
+	msgs := appendAnthropicUserMessage(nil, msg, "", nil)
 	require.Len(t, msgs, 1)
 	require.NotNil(t, msgs[0].OfUser)
 
@@ -1149,7 +1175,7 @@ func TestAppendAnthropicUserMessage_TextOnly(t *testing.T) {
 		Role:    anthropic.MessageRoleUser,
 		Content: anthropic.MessageContent{Text: "Hello"},
 	}
-	msgs := appendAnthropicUserMessage(nil, msg, "")
+	msgs := appendAnthropicUserMessage(nil, msg, "", nil)
 	require.Len(t, msgs, 1)
 	require.NotNil(t, msgs[0].OfUser)
 	assert.Equal(t, "Hello", msgs[0].OfUser.Content.Value)
@@ -1586,10 +1612,9 @@ func TestAppendAnthropicAssistantMessage_ToolUseArgumentsAreByteStable(t *testin
 // TestAnthropicToolsToOpenAI_PreservesGivenOrder makes "someone sorted the tools
 // array" a red build.
 //
-// Clients append newly loaded tools to the end, which is already optimal for
-// prefix caching: every previously sent tool keeps its byte position, so only
-// the tail is recomputed. Sorting would insert new tools into the middle and
-// collapse the common prefix to zero on every load event.
+// Chat templates render the tools ahead of the conversation, in the order given,
+// so a reordered array moves every byte after the first tool that changed place
+// and the backend prefix cache has nothing left to reuse.
 func TestAnthropicToolsToOpenAI_PreservesGivenOrder(t *testing.T) {
 	in := []anthropic.ToolUnion{
 		{Tool: &anthropic.Tool{Type: "custom", Name: "Write"}},
@@ -1852,23 +1877,173 @@ func TestToolResultToText(t *testing.T) {
 	ref := func(name string) anthropic.ToolResultContentItem {
 		return anthropic.ToolResultContentItem{ToolReference: &anthropic.ToolReferenceBlockParam{Type: "tool_reference", ToolName: name}}
 	}
+	// The zebra schema is deliberately non-canonical: its bytes must come out as sent.
+	deferred := map[string]*anthropic.Tool{
+		"zebra_lookup": {
+			Name: "zebra_lookup", Description: "Look up a <zebra>.", DeferLoading: ptr.To(true),
+			InputSchema: json.RawMessage(`{"required":["q"],"type":"object","properties":{"q": {"type":"string"}}}`),
+		},
+		"yak_count": {Name: "yak_count", DeferLoading: ptr.To(true), InputSchema: json.RawMessage(`{"type":"object"}`)},
+	}
+	const (
+		zebraLine = `{"name":"zebra_lookup","description":"Look up a <zebra>.","parameters":{"required":["q"],"type":"object","properties":{"q": {"type":"string"}}}}`
+		yakLine   = `{"name":"yak_count","parameters":{"type":"object"}}`
+	)
 	tests := []struct {
-		name  string
-		items []anthropic.ToolResultContentItem
-		want  string
+		name     string
+		deferred map[string]*anthropic.Tool
+		items    []anthropic.ToolResultContentItem
+		want     string
 	}{
 		{name: "tool_reference names the loaded tool", items: []anthropic.ToolResultContentItem{ref("zebra_lookup")}, want: "Tool loaded: zebra_lookup"},
 		{name: "one line per tool_reference", items: []anthropic.ToolResultContentItem{ref("a"), ref("b")}, want: "Tool loaded: a\nTool loaded: b"},
 		{name: "tool_reference after text", items: []anthropic.ToolResultContentItem{text("found"), ref("zebra_lookup")}, want: "found\nTool loaded: zebra_lookup"},
 		{name: "text items keep their bytes", items: []anthropic.ToolResultContentItem{text("a"), text("b")}, want: "ab"},
+		{
+			name: "deferred tool_reference carries the tool definition", deferred: deferred,
+			items: []anthropic.ToolResultContentItem{ref("zebra_lookup")},
+			want:  "<tools>\n" + zebraLine + "\n</tools>",
+		},
+		{
+			name: "deferred tool_references share one block in the given order", deferred: deferred,
+			items: []anthropic.ToolResultContentItem{ref("yak_count"), ref("zebra_lookup")},
+			want:  "<tools>\n" + yakLine + "\n" + zebraLine + "\n</tools>",
+		},
+		{
+			name: "deferred tool_reference after text", deferred: deferred,
+			items: []anthropic.ToolResultContentItem{text("found"), ref("yak_count")},
+			want:  "found\n<tools>\n" + yakLine + "\n</tools>",
+		},
+		{
+			name: "tool_reference to a tool that is not deferred keeps its name line", deferred: deferred,
+			items: []anthropic.ToolResultContentItem{ref("Bash")},
+			want:  "Tool loaded: Bash",
+		},
+		{
+			name: "name lines come before the definitions", deferred: deferred,
+			items: []anthropic.ToolResultContentItem{ref("zebra_lookup"), ref("Bash")},
+			want:  "Tool loaded: Bash\n<tools>\n" + zebraLine + "\n</tools>",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got := toolResultToText(&anthropic.ToolResultBlockParam{
 				Type: "tool_result", ToolUseID: "tu_1",
 				Content: &anthropic.ToolResultContent{Array: tt.items},
-			})
+			}, tt.deferred)
 			assert.Equal(t, tt.want, got)
 		})
 	}
+}
+
+func TestDeferredAnthropicTools(t *testing.T) {
+	var tools []anthropic.ToolUnion
+	require.NoError(t, json.Unmarshal([]byte(`[
+		{"name":"Bash","input_schema":{"type":"object"}},
+		{"name":"Read","input_schema":{"type":"object"},"defer_loading":false},
+		{"type":"bash_20250124","name":"bash"},
+		{"name":"zebra_lookup","input_schema":{"type":"object"},"defer_loading":true}
+	]`), &tools))
+
+	got := deferredAnthropicTools(tools)
+	require.Len(t, got, 1)
+	require.Contains(t, got, "zebra_lookup")
+	assert.Same(t, tools[3].Tool, got["zebra_lookup"])
+
+	assert.Empty(t, deferredAnthropicTools(tools[:3]))
+}
+
+// TestBuildOpenAIChatCompletionRequest_ToolLoadKeepsPrefix replays the three requests
+// Claude Code sends around two tool searches. On each load it adds the loaded tool to
+// tools with defer_loading, re-sorts the deferred tools and moves the non-deferred
+// ones ahead of them, and leaves system and every earlier message as they were.
+//
+// A chat template that honours defer_loading renders only the tools without it ahead
+// of the conversation. Those, and every message already sent, must therefore reach
+// the backend with the same bytes on each request, or the backend prefix cache has to
+// recompute the whole conversation on every tool load.
+func TestBuildOpenAIChatCompletionRequest_ToolLoadKeepsPrefix(t *testing.T) {
+	const (
+		bash        = `{"name":"Bash","description":"Run a command.","input_schema":{"type":"object","properties":{"command":{"type":"string"}}}}`
+		toolSearch  = `{"name":"ToolSearch","description":"Load deferred tools.","input_schema":{"type":"object","properties":{"query":{"type":"string"}}}}`
+		write       = `{"name":"Write","description":"Write a file.","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}`
+		placeholder = `{"name":"DeferredToolPlaceholder","description":"Never call this tool.","input_schema":{"type":"object","properties":{}},"defer_loading":true}`
+		zebra       = `{"name":"mcp__zoo__zebra_lookup","description":"Look up a zebra.","input_schema":{"type":"object","properties":{"q":{"type":"string"}}},"defer_loading":true}`
+		yak         = `{"name":"mcp__zoo__yak_count","description":"Count the yaks.","input_schema":{"type":"object","properties":{"herd":{"type":"string"}}},"defer_loading":true}`
+
+		firstUser    = `{"role":"user","content":[{"type":"text","text":"Look up marty, then count the yaks."}]}`
+		context      = `{"role":"system","content":"Deferred tools: mcp__zoo__zebra_lookup, mcp__zoo__yak_count"}`
+		searchZebra  = `{"role":"assistant","content":[{"type":"tool_use","id":"tu_1","name":"ToolSearch","input":{"query":"select:mcp__zoo__zebra_lookup"}}]}`
+		zebraLoaded  = `{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_1","content":[{"type":"tool_reference","tool_name":"mcp__zoo__zebra_lookup"}]}]}`
+		callZebra    = `{"role":"assistant","content":[{"type":"tool_use","id":"tu_2","name":"mcp__zoo__zebra_lookup","input":{"q":"marty"}}]}`
+		zebraResult  = `{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_2","content":[{"type":"text","text":"stripes: 42"}]}]}`
+		searchYak    = `{"role":"assistant","content":[{"type":"tool_use","id":"tu_3","name":"ToolSearch","input":{"query":"select:mcp__zoo__yak_count"}}]}`
+		yakLoaded    = `{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_3","content":[{"type":"tool_reference","tool_name":"mcp__zoo__yak_count"}]}]}`
+		zebraDefLine = `{"name":"mcp__zoo__zebra_lookup","description":"Look up a zebra.","parameters":{"type":"object","properties":{"q":{"type":"string"}}}}`
+	)
+	request := func(tools, messages []string) *openai.ChatCompletionRequest {
+		t.Helper()
+		raw := `{"model":"m","max_tokens":16,"system":"You are a coding agent.","tools":[` + strings.Join(tools, ",") + `],"messages":[` + strings.Join(messages, ",") + `]}`
+		var body anthropic.MessagesRequest
+		require.NoError(t, json.Unmarshal([]byte(raw), &body))
+		req, err := buildOpenAIChatCompletionRequest(&body, "")
+		require.NoError(t, err)
+		return req
+	}
+	requests := []*openai.ChatCompletionRequest{
+		request(
+			[]string{bash, toolSearch, placeholder, write},
+			[]string{firstUser, context},
+		),
+		request(
+			[]string{bash, toolSearch, write, placeholder, zebra},
+			[]string{firstUser, context, searchZebra, zebraLoaded},
+		),
+		request(
+			[]string{bash, toolSearch, write, yak, placeholder, zebra},
+			[]string{firstUser, context, searchZebra, zebraLoaded, callZebra, zebraResult, searchYak, yakLoaded},
+		),
+	}
+
+	// What a template that honours defer_loading renders ahead of the conversation.
+	promptHead := func(req *openai.ChatCompletionRequest) string {
+		var shown []openai.Tool
+		for _, tool := range req.Tools {
+			if tool.Function.DeferLoading == nil {
+				shown = append(shown, tool)
+			}
+		}
+		return string(mustMarshal(t, shown))
+	}
+	deferredNames := func(req *openai.ChatCompletionRequest) []string {
+		var names []string
+		for _, tool := range req.Tools {
+			if tool.Function.DeferLoading != nil {
+				require.True(t, *tool.Function.DeferLoading)
+				names = append(names, tool.Function.Name)
+			}
+		}
+		return names
+	}
+
+	assert.Equal(t, []string{"DeferredToolPlaceholder"}, deferredNames(requests[0]))
+	assert.Equal(t, []string{"DeferredToolPlaceholder", "mcp__zoo__zebra_lookup"}, deferredNames(requests[1]))
+	assert.Equal(t, []string{"mcp__zoo__yak_count", "DeferredToolPlaceholder", "mcp__zoo__zebra_lookup"}, deferredNames(requests[2]))
+
+	for i := 1; i < len(requests); i++ {
+		prev, next := requests[i-1], requests[i]
+		//nolint:testifylint // The wire bytes are the property under test.
+		assert.Equal(t, promptHead(prev), promptHead(next), "request %d: tools shown ahead of the conversation changed", i)
+		require.Greater(t, len(next.Messages), len(prev.Messages))
+		for j := range prev.Messages {
+			//nolint:testifylint // The wire bytes are the property under test.
+			assert.Equal(t, string(mustMarshal(t, prev.Messages[j])), string(mustMarshal(t, next.Messages[j])),
+				"request %d: message %d changed", i, j)
+		}
+	}
+
+	// The definition of a loaded tool stands where the search result loaded it.
+	loaded := requests[1].Messages[len(requests[1].Messages)-1]
+	require.NotNil(t, loaded.OfTool)
+	assert.Equal(t, "<tools>\n"+zebraDefLine+"\n</tools>", loaded.OfTool.Content.Value)
 }

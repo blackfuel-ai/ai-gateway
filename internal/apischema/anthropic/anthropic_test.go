@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"k8s.io/utils/ptr"
 
 	"github.com/envoyproxy/ai-gateway/internal/json"
 )
@@ -721,6 +722,15 @@ func TestToolUnion_UnmarshalJSON(t *testing.T) {
 			}},
 		},
 		{
+			name:    "custom tool with defer_loading",
+			jsonStr: `{"type":"custom","name":"my_tool","input_schema":{"type":"object"},"defer_loading":true}`,
+			want: ToolUnion{Tool: &Tool{
+				Type: "custom", Name: "my_tool",
+				InputSchema:  json.RawMessage(`{"type":"object"}`),
+				DeferLoading: ptr.To(true),
+			}},
+		},
+		{
 			name:    "bash tool",
 			jsonStr: `{"type":"bash_20250124","name":"bash"}`,
 			want:    ToolUnion{BashTool: &BashTool{Type: "bash_20250124", Name: "bash"}},
@@ -793,6 +803,11 @@ func TestToolUnion_MarshalJSON(t *testing.T) {
 			name: "custom tool",
 			tu:   ToolUnion{Tool: &Tool{Type: "custom", Name: "t", InputSchema: json.RawMessage(`{"type":"object"}`)}},
 			want: `{"type":"custom","name":"t","input_schema":{"type":"object"}}`,
+		},
+		{
+			name: "custom tool with defer_loading",
+			tu:   ToolUnion{Tool: &Tool{Type: "custom", Name: "t", InputSchema: json.RawMessage(`{"type":"object"}`), DeferLoading: ptr.To(true)}},
+			want: `{"type":"custom","name":"t","input_schema":{"type":"object"},"defer_loading":true}`,
 		},
 		{
 			name: "bash tool",

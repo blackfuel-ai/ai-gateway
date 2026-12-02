@@ -59,6 +59,17 @@ func TestCountTokensToOpenAITokenize_RequestBody(t *testing.T) {
 			expToolNames: []string{"Bash"},
 		},
 		{
+			name: "a loaded deferred tool is counted where its tool_reference stands",
+			original: `{"model":"m","messages":[{"role":"user","content":"hi"},` +
+				`{"role":"assistant","content":[{"type":"tool_use","id":"tu_1","name":"ToolSearch","input":{"query":"zebra"}}]},` +
+				`{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_1","content":[{"type":"tool_reference","tool_name":"zebra_lookup"}]}]}],` +
+				`"tools":[{"name":"ToolSearch","input_schema":{"type":"object"}},` +
+				`{"name":"zebra_lookup","description":"Look up a zebra.","input_schema":{"type":"object"},"defer_loading":true}]}`,
+			expModel:     "m",
+			expMessages:  []string{"hi", "ToolSearch", "Look up a zebra."},
+			expToolNames: []string{"ToolSearch", "zebra_lookup"},
+		},
+		{
 			name:              "model override",
 			original:          `{"model":"m","messages":[{"role":"user","content":"hello"}]}`,
 			modelNameOverride: "override-model",
