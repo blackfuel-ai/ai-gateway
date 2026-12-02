@@ -70,11 +70,13 @@ func (t *countTokensToOpenAITokenizeTranslator) RequestBody(_ []byte, body *anth
 	// Anthropic->OpenAI helpers apply directly once the countable fields are
 	// lifted across. Only system, messages and tools contribute to the count;
 	// the sampling parameters MessagesRequest carries have no bearing on it and
-	// /tokenize would reject them.
+	// /tokenize would reject them. The messages need the tools too: a tool search
+	// result renders the definition of each deferred tool it loads.
 	messages := anthropicMessagesToOpenAI(&anthropicschema.MessagesRequest{
 		Model:    body.Model,
 		Messages: body.Messages,
 		System:   body.System,
+		Tools:    body.Tools,
 	})
 
 	req := &tokenize.ChatRequest{

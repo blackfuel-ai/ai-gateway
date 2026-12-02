@@ -9,6 +9,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 
+	"k8s.io/utils/ptr"
+
 	"github.com/envoyproxy/ai-gateway/internal/apischema/anthropic"
 )
 
@@ -53,8 +55,8 @@ type toolsDigest struct {
 
 // computeToolsDigest fingerprints the tool definitions that will reach the
 // backend. It hashes incrementally from the fields the translation forwards
-// (name, description and the raw input schema), so it allocates nothing and never
-// marshals the tools block.
+// (name, description, the raw input schema and a set defer_loading flag), so it
+// allocates nothing and never marshals the tools block.
 func computeToolsDigest(tools []anthropic.ToolUnion) toolsDigest {
 	d := toolsDigest{present: true}
 	if len(tools) == 0 {
@@ -86,6 +88,10 @@ func computeToolsDigest(tools []anthropic.ToolUnion) toolsDigest {
 		h.Write(sep)
 		h.Write(tool.InputSchema)
 		h.Write(sep)
+		if ptr.Deref(tool.DeferLoading, false) {
+			h.Write(deferLoadingMark)
+			h.Write(sep)
+		}
 
 		d.count++
 		d.bytes += len(tool.Name) + len(tool.Description) + len(tool.InputSchema) + 3
@@ -99,6 +105,9 @@ func computeToolsDigest(tools []anthropic.ToolUnion) toolsDigest {
 	d.prefixFP = shortHash(prefixSum)
 	return d
 }
+
+// deferLoadingMark is what a tool forwarded with defer_loading adds to the digest.
+var deferLoadingMark = []byte("defer_loading")
 
 // shortHash renders a digest the way redaction.ComputeContentHash does.
 func shortHash(sum []byte) string {

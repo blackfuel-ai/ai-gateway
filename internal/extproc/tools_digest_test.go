@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/structpb"
+	"k8s.io/utils/ptr"
 
 	"github.com/envoyproxy/ai-gateway/internal/apischema/anthropic"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
@@ -75,6 +76,22 @@ func TestComputeToolsDigest_SchemaEditChangesFingerprint(t *testing.T) {
 	assert.NotEqual(t,
 		computeToolsDigest([]anthropic.ToolUnion{original}).fp,
 		computeToolsDigest([]anthropic.ToolUnion{edited}).fp)
+}
+
+// TestComputeToolsDigest_DeferLoadingChangesFingerprint covers the one flag the
+// translation forwards beside name, description and schema: a tool that turns
+// deferred reaches the backend with different bytes, and one that states
+// defer_loading false reaches it like one that states nothing.
+func TestComputeToolsDigest_DeferLoadingChangesFingerprint(t *testing.T) {
+	plain := testTool(t, "zebra_lookup")
+	deferred := testTool(t, "zebra_lookup")
+	deferred.Tool.DeferLoading = ptr.To(true)
+	notDeferred := testTool(t, "zebra_lookup")
+	notDeferred.Tool.DeferLoading = ptr.To(false)
+
+	plainFP := computeToolsDigest([]anthropic.ToolUnion{plain}).fp
+	assert.NotEqual(t, plainFP, computeToolsDigest([]anthropic.ToolUnion{deferred}).fp)
+	assert.Equal(t, plainFP, computeToolsDigest([]anthropic.ToolUnion{notDeferred}).fp)
 }
 
 // TestComputeToolsDigest_CountsDroppedTools covers both kinds of union member
