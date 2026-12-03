@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"maps"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
@@ -24,9 +25,12 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/structpb"
 
+	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
+	"github.com/envoyproxy/ai-gateway/internal/endpointspec"
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
 	internaltesting "github.com/envoyproxy/ai-gateway/internal/testing"
+	"github.com/envoyproxy/ai-gateway/internal/tracing/tracingapi"
 )
 
 func requireNewServerWithMockProcessor(t *testing.T) (*Server, *mockProcessor) {
@@ -35,9 +39,9 @@ func requireNewServerWithMockProcessor(t *testing.T) (*Server, *mockProcessor) {
 	})), false)
 	require.NoError(t, err)
 	require.NotNil(t, s)
-	s.config = &filterapi.RuntimeConfig{}
+	s.config.Store(&filterapi.RuntimeConfig{})
 
-	m := newMockProcessor(s.config, s.logger)
+	m := newMockProcessor(s.config.Load(), s.logger)
 	s.Register("/", func(*filterapi.RuntimeConfig, map[string]string, *slog.Logger, bool, bool) (Processor, error) {
 		return m, nil
 	})
@@ -50,7 +54,7 @@ func TestServer_LoadConfig(t *testing.T) {
 	s := &Server{}
 	err := s.LoadConfig(t.Context(), config)
 	require.NoError(t, err)
-	require.NotNil(t, s.config)
+	require.NotNil(t, s.config.Load())
 }
 
 func TestServer_Check(t *testing.T) {
@@ -312,7 +316,7 @@ func TestServer_Process(t *testing.T) {
 	})
 }
 
-// recordingSetBackendProcessor records the arguments setBackend hands to Processor.SetBackend.
+// recordingSetBackendProcessor records the arguments newUpstreamProcessor hands to Processor.SetBackend.
 type recordingSetBackendProcessor struct {
 	passThroughProcessor
 	backend   *filterapi.RuntimeBackend
@@ -325,9 +329,9 @@ func (r *recordingSetBackendProcessor) SetBackend(_ context.Context, backend *fi
 	return nil
 }
 
-func TestServer_setBackend(t *testing.T) {
+func TestServer_newUpstreamProcessor(t *testing.T) {
 	s, _ := requireNewServerWithMockProcessor(t)
-	s.config.Backends = map[string]*filterapi.RuntimeBackend{"openai": {Backend: &filterapi.Backend{Name: "openai"}}}
+	s.config.Load().Backends = map[string]*filterapi.RuntimeBackend{"openai": {Backend: &filterapi.Backend{Name: "openai"}}}
 	routerProc := &mockProcessor{}
 
 	for _, isEndpointPicker := range []bool{true, false} {
@@ -338,7 +342,11 @@ func TestServer_setBackend(t *testing.T) {
 			}
 
 			rec := &recordingSetBackendProcessor{}
-			err := s.setBackend(t.Context(), rec, routerProc, isEndpointPicker, &extprocv3.ProcessingRequest{
+			newProcessor := func(config *filterapi.RuntimeConfig) (Processor, error) {
+				require.Same(t, s.config.Load(), config)
+				return rec, nil
+			}
+			p, err := s.newUpstreamProcessor(t.Context(), s.logger, newProcessor, routerProc, isEndpointPicker, &extprocv3.ProcessingRequest{
 				Attributes: map[string]*structpb.Struct{
 					"envoy.filters.http.ext_proc": {Fields: map[string]*structpb.Value{
 						attributeKey: {Kind: &structpb.Value_StringValue{
@@ -354,11 +362,223 @@ func TestServer_setBackend(t *testing.T) {
 			// The backend name and route name resolved from the attributes, and the router
 			// processor handed in by Process, must all reach the upstream processor.
 			require.NoError(t, err)
+			require.Same(t, Processor(rec), p)
 			require.Equal(t, "openai", rec.backend.Backend.Name)
 			require.Equal(t, "route-a", rec.routeName)
 			require.Same(t, Processor(routerProc), rec.router)
 		})
 	}
+}
+
+// configWithBackends returns a config holding the named backends.
+func configWithBackends(names ...string) *filterapi.Config {
+	c := &filterapi.Config{}
+	for _, name := range names {
+		c.Backends = append(c.Backends, filterapi.Backend{Name: name})
+	}
+	return c
+}
+
+func TestServer_awaitBackend(t *testing.T) {
+	// newServer returns a server that has loaded a config holding only the "old" backend.
+	newServer := func(t *testing.T) *Server {
+		s, err := NewServer(slog.New(slog.DiscardHandler), false)
+		require.NoError(t, err)
+		require.NoError(t, s.LoadConfig(t.Context(), configWithBackends("old")))
+		return s
+	}
+	reloadRequested := func(s *Server) bool {
+		select {
+		case <-s.ReloadRequests():
+			return true
+		default:
+			return false
+		}
+	}
+
+	t.Run("known backend", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			s := newServer(t)
+			start := time.Now()
+			config, backend, err := s.awaitBackend(t.Context(), s.logger, "old")
+			require.NoError(t, err)
+			require.Same(t, s.config.Load(), config)
+			require.Same(t, config.Backends["old"], backend)
+			require.Zero(t, time.Since(start))
+			require.False(t, reloadRequested(s))
+		})
+	})
+	t.Run("backend appears while waiting", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			s := newServer(t)
+			start := time.Now()
+			// The new config is loaded only because the waiting request asked for it.
+			go func() {
+				<-s.ReloadRequests()
+				time.Sleep(3 * time.Second)
+				_ = s.LoadConfig(t.Context(), configWithBackends("old", "new"))
+			}()
+			config, backend, err := s.awaitBackend(t.Context(), s.logger, "new")
+			require.NoError(t, err)
+			require.Same(t, s.config.Load(), config)
+			require.Same(t, config.Backends["new"], backend)
+			require.InDelta(t, 3*time.Second, time.Since(start), float64(backendWaitInterval))
+		})
+	})
+	t.Run("first config loaded while waiting", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			s, err := NewServer(slog.New(slog.DiscardHandler), false)
+			require.NoError(t, err)
+			go func() {
+				time.Sleep(time.Second)
+				_ = s.LoadConfig(t.Context(), configWithBackends("new"))
+			}()
+			_, _, err = s.awaitBackend(t.Context(), s.logger, "new")
+			require.NoError(t, err)
+		})
+	})
+	t.Run("backend never appears", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			s := newServer(t)
+			start := time.Now()
+			_, _, err := s.awaitBackend(t.Context(), s.logger, "new")
+			require.Equal(t, codes.Internal, status.Code(err))
+			require.ErrorContains(t, err, "unknown backend: new")
+			require.Equal(t, backendWaitTimeout, time.Since(start))
+		})
+	})
+	t.Run("request canceled while waiting", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			s := newServer(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			time.AfterFunc(100*time.Millisecond, cancel)
+			start := time.Now()
+			_, _, err := s.awaitBackend(ctx, s.logger, "new")
+			require.Equal(t, codes.Canceled, status.Code(err))
+			require.Equal(t, 100*time.Millisecond, time.Since(start))
+		})
+	})
+	t.Run("removed backend", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			s := newServer(t)
+			before := s.config.Load()
+			require.NoError(t, s.LoadConfig(t.Context(), configWithBackends("new")))
+
+			// Another config without the backend does not extend its retention.
+			time.Sleep(removedBackendRetention - time.Second)
+			require.NoError(t, s.LoadConfig(t.Context(), configWithBackends("new", "newer")))
+			start := time.Now()
+			config, backend, err := s.awaitBackend(t.Context(), s.logger, "old")
+			require.NoError(t, err)
+			require.Same(t, before, config)
+			require.Same(t, before.Backends["old"], backend)
+			require.Zero(t, time.Since(start))
+			require.False(t, reloadRequested(s))
+
+			time.Sleep(time.Second)
+			_, _, err = s.awaitBackend(t.Context(), s.logger, "old")
+			require.ErrorContains(t, err, "unknown backend: old")
+
+			// The next load forgets the expired backend and the config it came from.
+			require.NoError(t, s.LoadConfig(t.Context(), configWithBackends("new", "newer")))
+			require.Empty(t, s.removedBackends)
+		})
+	})
+	t.Run("removed backend added back", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			s := newServer(t)
+			require.NoError(t, s.LoadConfig(t.Context(), configWithBackends("new")))
+			require.NoError(t, s.LoadConfig(t.Context(), configWithBackends("old", "new")))
+			config, _, err := s.awaitBackend(t.Context(), s.logger, "old")
+			require.NoError(t, err)
+			require.Same(t, s.config.Load(), config)
+		})
+	})
+}
+
+// TestServer_Process_CostsOfBackendAddedAfterArrival drives a request that reached the router filter before the config
+// holding its backend was loaded: its response must be accounted with the cost entries of that config.
+func TestServer_Process_CostsOfBackendAddedAfterArrival(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, err := NewServer(slog.New(slog.DiscardHandler), false)
+		require.NoError(t, err)
+		s.uuidFn = func() string { return "uuid" }
+		s.Register("/v1/chat/completions", NewFactory(
+			&mockMetricsFactory{},
+			tracingapi.NoopTracer[openai.ChatCompletionRequest, openai.ChatCompletionResponse, openai.ChatCompletionResponseChunk]{},
+			endpointspec.ChatCompletionsEndpointSpec{}))
+		require.NoError(t, s.LoadConfig(t.Context(), configWithBackends("other")))
+
+		headers := &corev3.HeaderMap{Headers: []*corev3.HeaderValue{{Key: ":path", Value: "/v1/chat/completions"}, {Key: "x-request-id", Value: "req-1"}}}
+		routerRequests := make(chan *extprocv3.ProcessingRequest)
+		router := &channelProcessingStream{
+			mockExternalProcessingStream: mockExternalProcessingStream{t: t, ctx: t.Context()},
+			reqs:                         routerRequests, sent: make(chan *extprocv3.ProcessingResponse, 4),
+		}
+		routerDone := make(chan error, 1)
+		go func() { routerDone <- s.Process(router) }()
+		routerRequests <- &extprocv3.ProcessingRequest{Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{Headers: headers}}}
+		<-router.sent
+		routerRequests <- &extprocv3.ProcessingRequest{Request: &extprocv3.ProcessingRequest_RequestBody{RequestBody: &extprocv3.HttpBody{
+			Body: []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`), EndOfStream: true,
+		}}}
+		<-router.sent
+
+		go func() {
+			time.Sleep(time.Second)
+			c := configWithBackends("other", "openai")
+			c.Backends[1].Schema = filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI}
+			c.LLMRequestCosts = []filterapi.LLMRequestCost{{
+				RouteName: "route-a", Backend: "openai", Type: filterapi.LLMRequestCostTypeOutputToken, MetadataKey: "quota",
+			}}
+			_ = s.LoadConfig(t.Context(), c)
+		}()
+		upstream := &queuedProcessingStream{
+			mockExternalProcessingStream: mockExternalProcessingStream{t: t, ctx: t.Context()},
+			reqs: []*extprocv3.ProcessingRequest{upstreamHeadersRequest(
+				&corev3.HeaderValue{Key: ":path", Value: "/v1/chat/completions"},
+				&corev3.HeaderValue{Key: internalReqIDHeader, Value: "req-1-uuid"},
+			)},
+		}
+		require.NoError(t, s.Process(upstream))
+		require.Len(t, upstream.sent, 1)
+
+		routerRequests <- &extprocv3.ProcessingRequest{Request: &extprocv3.ProcessingRequest_ResponseHeaders{ResponseHeaders: &extprocv3.HttpHeaders{
+			Headers: &corev3.HeaderMap{Headers: []*corev3.HeaderValue{{Key: ":status", Value: "200"}}},
+		}}}
+		<-router.sent
+		routerRequests <- &extprocv3.ProcessingRequest{Request: &extprocv3.ProcessingRequest_ResponseBody{ResponseBody: &extprocv3.HttpBody{
+			Body:        []byte(`{"model":"m","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":7,"total_tokens":10}}`),
+			EndOfStream: true,
+		}}}
+		resp := <-router.sent
+		require.Equal(t, float64(7), resp.DynamicMetadata.GetFields()[internalapi.AIGatewayFilterMetadataNamespace].
+			GetStructValue().GetFields()["quota"].GetNumberValue())
+		close(routerRequests)
+		require.NoError(t, <-routerDone)
+	})
+}
+
+// channelProcessingStream serves the requests sent on reqs, then io.EOF once it is closed.
+type channelProcessingStream struct {
+	mockExternalProcessingStream
+	reqs chan *extprocv3.ProcessingRequest
+	sent chan *extprocv3.ProcessingResponse
+}
+
+// Recv implements [extprocv3.ExternalProcessor_ProcessServer].
+func (c *channelProcessingStream) Recv() (*extprocv3.ProcessingRequest, error) {
+	req, ok := <-c.reqs
+	if !ok {
+		return nil, io.EOF
+	}
+	return req, nil
+}
+
+// Send implements [extprocv3.ExternalProcessor_ProcessServer].
+func (c *channelProcessingStream) Send(resp *extprocv3.ProcessingResponse) error {
+	c.sent <- resp
+	return nil
 }
 
 func TestResolveBackendName(t *testing.T) {
@@ -489,7 +709,7 @@ func TestServer_ProcessorSelection(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, s)
 
-	s.config = &filterapi.RuntimeConfig{}
+	s.config.Store(&filterapi.RuntimeConfig{})
 	s.Register("/one", func(*filterapi.RuntimeConfig, map[string]string, *slog.Logger, bool, bool) (Processor, error) {
 		// Returning nil guarantees that the test will fail if this processor is selected.
 		return nil, nil
@@ -764,8 +984,8 @@ func TestServer_processMsg_RedactsCredentialMutation(t *testing.T) {
 	}))
 	s, err := NewServer(logger, false) // enableRedaction=false, debug on
 	require.NoError(t, err)
-	s.config = &filterapi.RuntimeConfig{}
-	m := newMockProcessor(s.config, s.logger).(*mockProcessor)
+	s.config.Store(&filterapi.RuntimeConfig{})
+	m := newMockProcessor(s.config.Load(), s.logger).(*mockProcessor)
 	s.Register("/", func(*filterapi.RuntimeConfig, map[string]string, *slog.Logger, bool, bool) (Processor, error) {
 		return m, nil
 	})
@@ -1179,7 +1399,7 @@ func upstreamHeadersRequest(headers ...*corev3.HeaderValue) *extprocv3.Processin
 // ChatCompletions one, or SetBackend gets a router processor of the wrong type.
 func TestServer_UpstreamProcessorFollowsRouterFactory(t *testing.T) {
 	s, _ := requireNewServerWithMockProcessor(t)
-	s.config.Backends = map[string]*filterapi.RuntimeBackend{
+	s.config.Load().Backends = map[string]*filterapi.RuntimeBackend{
 		"openai": {Backend: &filterapi.Backend{Name: "openai"}},
 	}
 	s.uuidFn = func() string { return "uuid" }
@@ -1255,7 +1475,7 @@ func TestServer_UpstreamProcessorFollowsRouterFactory(t *testing.T) {
 
 func TestServer_Process_UpstreamWithoutRouterEntry(t *testing.T) {
 	s, _ := requireNewServerWithMockProcessor(t)
-	s.config.Backends = map[string]*filterapi.RuntimeBackend{"openai": {Backend: &filterapi.Backend{Name: "openai"}}}
+	s.config.Load().Backends = map[string]*filterapi.RuntimeBackend{"openai": {Backend: &filterapi.Backend{Name: "openai"}}}
 	stream := &queuedProcessingStream{
 		mockExternalProcessingStream: mockExternalProcessingStream{t: t, ctx: t.Context()},
 		reqs: []*extprocv3.ProcessingRequest{upstreamHeadersRequest(

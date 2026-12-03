@@ -74,7 +74,7 @@ func TestStartConfigBundleWatcher(t *testing.T) {
 
 		writeBundle("version: dev\nbackends:\n- name: first\n")
 		logger, buf := newTestLoggerWithBuffer()
-		err := StartConfigBundleWatcher(t.Context(), bundleDir, rcv, logger, tickInterval)
+		err := StartConfigBundleWatcher(t.Context(), bundleDir, rcv, logger, tickInterval, nil)
 		require.NoError(t, err)
 
 		require.Eventually(t, func() bool {
@@ -95,6 +95,49 @@ func TestStartConfigBundleWatcher(t *testing.T) {
 		require.Eventually(t, func() bool {
 			return strings.Contains(buf.String(), "failed to update bundled config")
 		}, time.Second, tickInterval, buf.String())
+	})
+}
+
+func TestStartConfigBundleWatcher_reloadOnRequest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		bundleDir := filepath.Join(t.TempDir(), "bundle")
+		require.NoError(t, os.MkdirAll(filepath.Join(bundleDir, "parts"), 0o700))
+		writeBundle := func(cfg string) {
+			raw := []byte(cfg)
+			requireAtomicWriteFile(t, time.Millisecond, filepath.Join(bundleDir, "parts/000"), raw, 0o600)
+			idxRaw, err := MarshalConfigBundleIndex(&ConfigBundleIndex{
+				Checksum: ConfigBundleChecksum(raw),
+				Parts:    []ConfigBundlePart{{Name: "part-000", Path: "parts/000"}},
+			})
+			require.NoError(t, err)
+			requireAtomicWriteFile(t, time.Millisecond, filepath.Join(bundleDir, ConfigBundleIndexFileName), idxRaw, 0o600)
+		}
+		writeBundle("version: dev\nbackends:\n- name: first\n")
+		rcv := &mockReceiver{}
+		logger, _ := newTestLoggerWithBuffer()
+		reload := make(chan struct{})
+		const tick = time.Hour
+		start := time.Now()
+		require.NoError(t, StartConfigBundleWatcher(t.Context(), bundleDir, rcv, logger, tick, reload))
+		require.Equal(t, "first", rcv.getConfig().Backends[0].Name)
+
+		writeBundle("version: dev\nbackends:\n- name: second\n")
+		synctest.Wait()
+		require.Equal(t, "first", rcv.getConfig().Backends[0].Name)
+		reload <- struct{}{}
+		synctest.Wait()
+		require.Equal(t, "second", rcv.getConfig().Backends[0].Name)
+
+		// A request right after a load is dropped, and the next one is served once the interval has passed.
+		writeBundle("version: dev\nbackends:\n- name: third\n")
+		reload <- struct{}{}
+		synctest.Wait()
+		require.Equal(t, "second", rcv.getConfig().Backends[0].Name)
+		time.Sleep(minReloadInterval)
+		reload <- struct{}{}
+		synctest.Wait()
+		require.Equal(t, "third", rcv.getConfig().Backends[0].Name)
+		require.Less(t, time.Since(start), tick)
 	})
 }
 

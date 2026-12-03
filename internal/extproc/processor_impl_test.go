@@ -1049,7 +1049,7 @@ func Test_chatCompletionProcessorRouterFilter_mirrorPresent_emitsCostMetadata(t 
 			},
 		},
 	}
-	primary := &chatCompletionProcessorUpstreamFilter{requestHeaders: map[string]string{":path": "/v1/chat/completions"}, metrics: &mockMetrics{}}
+	primary := &chatCompletionProcessorUpstreamFilter{config: rp.config, requestHeaders: map[string]string{":path": "/v1/chat/completions"}, metrics: &mockMetrics{}}
 	mirror := &chatCompletionProcessorUpstreamFilter{requestHeaders: map[string]string{":path": "/v1/chat/completions"}, metrics: &mockMetrics{}}
 
 	require.NoError(t, primary.SetBackend(t.Context(),

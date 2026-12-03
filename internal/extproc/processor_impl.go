@@ -67,7 +67,7 @@ func NewFactory[ReqT any, RespT any, RespChunkT any, EndpointSpecT endpointspec.
 		if !isUpstreamFilter {
 			return newRouterProcessor[ReqT, RespT, RespChunkT, EndpointSpecT](config, requestHeaders, logger, tracer, enableRedaction), nil
 		}
-		return newUpstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT](requestHeaders, f.NewMetrics(), logger), nil
+		return newUpstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT](config, requestHeaders, f.NewMetrics(), logger), nil
 	}
 }
 
@@ -121,6 +121,8 @@ type (
 	// This will be used together with [routerProcessor].
 	upstreamProcessor[ReqT, RespT, RespChunkT any, EndpointSpecT endpointspec.Spec[ReqT, RespT, RespChunkT]] struct {
 		parent *routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]
+		// config is the config the backend of this leg belongs to.
+		config *filterapi.RuntimeConfig
 
 		logger              *slog.Logger
 		requestHeaders      map[string]string
@@ -168,10 +170,11 @@ func newRouterProcessor[ReqT, RespT, RespChunkT any, EndpointSpecT endpointspec.
 }
 
 func newUpstreamProcessor[ReqT, RespT, RespChunkT any, EndpointSpecT endpointspec.Spec[ReqT, RespT, RespChunkT]](
-	reqHeader map[string]string, metrics metrics.Metrics,
+	config *filterapi.RuntimeConfig, reqHeader map[string]string, metrics metrics.Metrics,
 	logger *slog.Logger,
 ) *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT] {
 	return &upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]{
+		config:         config,
 		requestHeaders: reqHeader,
 		metrics:        metrics,
 		logger:         logger,
@@ -872,6 +875,9 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) SetBackend(c
 	// suppression then becomes belt-and-suspenders at ProcessResponseBody.
 	if !backend.Backend.IsMirror {
 		rp.upstreamFilter = u // Only assign after translator is confirmed valid
+		// The response is accounted with the config the backend belongs to: the one loaded when the request arrived
+		// has no cost entry for a backend added since.
+		rp.config = u.config
 	}
 
 	if headerSetter, ok := u.translator.(translator.RequestHeadersSetter); ok {

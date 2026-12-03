@@ -19,6 +19,9 @@ import (
 
 var errBundlePartNotFound = errors.New("bundle part not found")
 
+// minReloadInterval is the minimum time between two loads made on request.
+const minReloadInterval = 100 * time.Millisecond
+
 // ConfigReceiver is an interface that can receive *Config updates.
 // This is mostly for decoupling and testing purposes.
 type ConfigReceiver interface {
@@ -34,8 +37,9 @@ type bundleConfigWatcher struct {
 	versionStr string
 }
 
-// StartConfigBundleWatcher starts a watcher for the sharded bundle directory.
-func StartConfigBundleWatcher(ctx context.Context, bundlePath string, rcv ConfigReceiver, l *slog.Logger, tick time.Duration) error {
+// StartConfigBundleWatcher starts a watcher for the sharded bundle directory. The bundle is checked for changes every
+// tick, and whenever reload receives, at most once per [minReloadInterval]. A nil reload leaves only the tick.
+func StartConfigBundleWatcher(ctx context.Context, bundlePath string, rcv ConfigReceiver, l *slog.Logger, tick time.Duration, reload <-chan struct{}) error {
 	cw := &bundleConfigWatcher{rcv: rcv, l: l, path: bundlePath, versionStr: version.Parse()}
 
 	if err := cw.loadConfig(ctx); err != nil {
@@ -48,25 +52,31 @@ func StartConfigBundleWatcher(ctx context.Context, bundlePath string, rcv Config
 	}
 
 	l.Info("start watching the config bundle", slog.String("path", bundlePath), slog.String("interval", tick.String()))
-	go cw.watch(ctx, tick)
+	go cw.watch(ctx, tick, reload)
 	return nil
 }
 
-func (cw *bundleConfigWatcher) watch(ctx context.Context, tick time.Duration) {
+func (cw *bundleConfigWatcher) watch(ctx context.Context, tick time.Duration, reload <-chan struct{}) {
 	ticker := time.NewTicker(tick)
 	defer ticker.Stop()
+	var lastReload time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			cw.l.Info("stop watching the config bundle", slog.String("path", cw.path))
 			return
 		case <-ticker.C:
-			perTickCtx, cancel := context.WithTimeout(ctx, tick)
-			if err := cw.loadConfig(perTickCtx); err != nil {
-				cw.l.Error("failed to update bundled config", slog.String("error", err.Error()))
+		case <-reload:
+			if time.Since(lastReload) < minReloadInterval {
+				continue // The requester asks again while it waits.
 			}
-			cancel()
+			lastReload = time.Now()
 		}
+		loadCtx, cancel := context.WithTimeout(ctx, tick)
+		if err := cw.loadConfig(loadCtx); err != nil {
+			cw.l.Error("failed to update bundled config", slog.String("error", err.Error()))
+		}
+		cancel()
 	}
 }
 
