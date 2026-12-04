@@ -120,7 +120,7 @@ func admit(t *testing.T, rp *chatCompletionProcessorRouterFilter, stream bool) *
 
 // setBackend attaches an upstream leg to the request, a mirror one when mirror is set.
 func setBackend(t *testing.T, rp *chatCompletionProcessorRouterFilter, mirror bool) *chatCompletionProcessorUpstreamFilter {
-	u := &chatCompletionProcessorUpstreamFilter{requestHeaders: map[string]string{":path": "/v1/chat/completions"}, metrics: &mockMetrics{}}
+	u := &chatCompletionProcessorUpstreamFilter{config: rp.config, requestHeaders: map[string]string{":path": "/v1/chat/completions"}, metrics: &mockMetrics{}}
 	require.NoError(t, u.SetBackend(t.Context(),
 		&filterapi.RuntimeBackend{Backend: &filterapi.Backend{Name: "primary", Schema: filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI}, IsMirror: mirror}}, "route", rp))
 	return u
@@ -279,7 +279,7 @@ func TestUsageEstimate_RatioUsesAdmissionInputs(t *testing.T) {
 	run := func() {
 		rp := newUsageEstimateTestRouter(cfg, ue, headers)
 		admit(t, rp, false)
-		u := &chatCompletionProcessorUpstreamFilter{requestHeaders: map[string]string{":path": "/v1/chat/completions"}, metrics: &mockMetrics{}}
+		u := &chatCompletionProcessorUpstreamFilter{config: rp.config, requestHeaders: map[string]string{":path": "/v1/chat/completions"}, metrics: &mockMetrics{}}
 		require.NoError(t, u.SetBackend(t.Context(), &filterapi.RuntimeBackend{Backend: &filterapi.Backend{
 			Name: "primary", Schema: filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI}, ModelNameOverride: "overridden-model",
 		}}, "route", rp))

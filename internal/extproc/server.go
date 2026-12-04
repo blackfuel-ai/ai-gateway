@@ -11,10 +11,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 	"unicode/utf8"
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
@@ -54,17 +57,38 @@ func loggerFromContext(ctx context.Context) *slog.Logger {
 	return nil
 }
 
+const (
+	// backendWaitTimeout bounds how long a request waits for a config that holds its backend. It stays below the 10s
+	// message timeout of the upstream ext_proc filter, so the request fails with the error naming the backend.
+	backendWaitTimeout = 8 * time.Second
+	// backendWaitInterval is how often a waiting request asks for a config reload and looks its backend up again.
+	backendWaitInterval = 250 * time.Millisecond
+	// removedBackendRetention is how long a backend stays usable once a new config no longer holds it: Envoy can still
+	// route requests to it until it has applied the matching route change.
+	removedBackendRetention = 30 * time.Second
+)
+
 // Server implements the external processor server.
 type Server struct {
 	logger                        *slog.Logger
 	debugLogEnabled               bool
 	enableRedaction               bool
-	config                        *filterapi.RuntimeConfig
+	config                        atomic.Pointer[filterapi.RuntimeConfig] // nil until the first LoadConfig.
+	removedBackends               map[string]removedBackend
+	removedBackendsMutex          sync.RWMutex
+	reloadRequests                chan struct{}
 	processorFactories            map[string]ProcessorFactory
 	routerProcessorsPerReqID      map[string]routerEntry
 	routerProcessorsPerReqIDMutex sync.RWMutex
 	uuidFn                        func() string
 	usageEstimates                *usageEstimates
+}
+
+// removedBackend is a backend the current config no longer holds, usable until it expires.
+type removedBackend struct {
+	// config is the last config that held the backend.
+	config  *filterapi.RuntimeConfig
+	expires time.Time
 }
 
 // routerEntry is the per-request state kept by the router filter for the upstream filter(s).
@@ -100,6 +124,7 @@ func NewServer(logger *slog.Logger, enableRedaction bool, opts ...ServerOption) 
 		processorFactories:       make(map[string]ProcessorFactory),
 		routerProcessorsPerReqID: make(map[string]routerEntry),
 		uuidFn:                   uuid.NewString,
+		reloadRequests:           make(chan struct{}, 1),
 	}
 	for _, opt := range opts {
 		opt(srv)
@@ -113,8 +138,86 @@ func (s *Server) LoadConfig(ctx context.Context, config *filterapi.Config) error
 	if err != nil {
 		return fmt.Errorf("cannot create runtime filter config: %w", err)
 	}
-	s.config = newConfig // This is racey, but we don't care.
+	// Retained before the new config is visible, so that a removed backend is always found in one or the other.
+	s.retainRemovedBackends(newConfig)
+	s.config.Store(newConfig)
 	return nil
+}
+
+// retainRemovedBackends keeps the backends of the current config that newConfig does not hold usable for
+// [removedBackendRetention], and forgets the expired ones.
+func (s *Server) retainRemovedBackends(newConfig *filterapi.RuntimeConfig) {
+	now := time.Now()
+	s.removedBackendsMutex.Lock()
+	defer s.removedBackendsMutex.Unlock()
+	maps.DeleteFunc(s.removedBackends, func(_ string, r removedBackend) bool { return !now.Before(r.expires) })
+	current := s.config.Load()
+	if current == nil {
+		return
+	}
+	for name := range current.Backends {
+		if _, ok := newConfig.Backends[name]; ok {
+			continue
+		}
+		if s.removedBackends == nil {
+			s.removedBackends = make(map[string]removedBackend)
+		}
+		s.removedBackends[name] = removedBackend{config: current, expires: now.Add(removedBackendRetention)}
+	}
+}
+
+// ReloadRequests returns the channel on which the server asks for the config to be reloaded at once, because a request
+// was routed to a backend the current config does not hold.
+func (s *Server) ReloadRequests() <-chan struct{} {
+	return s.reloadRequests
+}
+
+// lookupBackend returns the backend and the config it belongs to: the current one, or the last one that held the
+// backend if it was removed less than [removedBackendRetention] ago.
+func (s *Server) lookupBackend(name string) (*filterapi.RuntimeConfig, *filterapi.RuntimeBackend, bool) {
+	if config := s.config.Load(); config != nil {
+		if backend, ok := config.Backends[name]; ok {
+			return config, backend, true
+		}
+	}
+	s.removedBackendsMutex.RLock()
+	defer s.removedBackendsMutex.RUnlock()
+	if removed, ok := s.removedBackends[name]; ok && time.Now().Before(removed.expires) {
+		return removed.config, removed.config.Backends[name], true
+	}
+	return nil, nil, false
+}
+
+// awaitBackend returns the backend and the config it belongs to, waiting up to [backendWaitTimeout] for a config that
+// holds it. Envoy and this server learn about a new backend separately, so Envoy can route requests to a backend
+// before the config holding it is loaded here.
+func (s *Server) awaitBackend(ctx context.Context, logger *slog.Logger, name string) (*filterapi.RuntimeConfig, *filterapi.RuntimeBackend, error) {
+	if config, backend, ok := s.lookupBackend(name); ok {
+		return config, backend, nil
+	}
+
+	start := time.Now()
+	ticker := time.NewTicker(backendWaitInterval)
+	defer ticker.Stop()
+	for time.Since(start) < backendWaitTimeout {
+		select {
+		case s.reloadRequests <- struct{}{}:
+		default: // A reload is already requested.
+		}
+		select {
+		case <-ctx.Done():
+			return nil, nil, status.FromContextError(ctx.Err()).Err()
+		case <-ticker.C:
+		}
+		if config, backend, ok := s.lookupBackend(name); ok {
+			logger.Info("request waited for the config of its backend",
+				slog.String("backend", name), slog.Duration("waited", time.Since(start)))
+			return config, backend, nil
+		}
+	}
+	logger.Warn("no config holds the backend of the request",
+		slog.String("backend", name), slog.Duration("waited", time.Since(start)))
+	return nil, nil, status.Errorf(codes.Internal, "unknown backend: %s", name)
 }
 
 // Register a new processor for the given request path.
@@ -168,7 +271,11 @@ func (s *Server) Process(stream extprocv3.ExternalProcessor_ProcessServer) (err 
 	}()
 	ctx := stream.Context()
 	if s.debugLogEnabled {
-		s.logger.Debug("handling a new stream", slog.Any("config_uuid", s.config.UUID))
+		var configUUID string
+		if c := s.config.Load(); c != nil {
+			configUUID = c.UUID
+		}
+		s.logger.Debug("handling a new stream", slog.String("config_uuid", configUUID))
 	}
 
 	// The processor will be instantiated when the first message containing the request headers is received.
@@ -253,14 +360,12 @@ func (s *Server) Process(stream extprocv3.ExternalProcessor_ProcessServer) (err 
 				if !ok {
 					return status.Errorf(codes.Internal, "no router processor found, request_id=%s", internalReqID)
 				}
-				p, err = entry.factory(s.config, headersMap, logger, true, s.enableRedaction)
-				if err != nil {
-					s.logger.Error("cannot create upstream processor", slog.String("error", err.Error()))
-					return status.Errorf(codes.Internal, "cannot create upstream processor: %v", err)
-				}
 				_, isEndpoinPicker := headersMap[internalapi.EndpointPickerHeaderKey]
-				if err = s.setBackend(ctx, p, entry.processor, isEndpoinPicker, req); err != nil {
-					// Every setBackend failure is already a status error; returning it as-is
+				newProcessor := func(config *filterapi.RuntimeConfig) (Processor, error) {
+					return entry.factory(config, headersMap, logger, true, s.enableRedaction)
+				}
+				if p, err = s.newUpstreamProcessor(ctx, logger, newProcessor, entry.processor, isEndpoinPicker, req); err != nil {
+					// Every newUpstreamProcessor failure is already a status error; returning it as-is
 					// keeps its code (re-wrapping downgraded codes.Internal to codes.Unknown).
 					s.logger.Error("cannot set backend", slog.String("error", err.Error()))
 					return err
@@ -285,7 +390,7 @@ func (s *Server) Process(stream extprocv3.ExternalProcessor_ProcessServer) (err 
 					s.logger.Error("cannot get processor", slog.String("error", err.Error()))
 					return status.Error(codes.NotFound, err.Error())
 				}
-				p, err = factory(s.config, headersMap, logger, false, s.enableRedaction)
+				p, err = factory(s.config.Load(), headersMap, logger, false, s.enableRedaction)
 				if err != nil {
 					s.logger.Error("cannot create router processor", slog.String("error", err.Error()))
 					return status.Errorf(codes.Internal, "cannot create router processor: %v", err)
@@ -437,30 +542,33 @@ func (s *Server) processMsg(ctx context.Context, p Processor, req *extprocv3.Pro
 	}
 }
 
-// setBackend retrieves the backend from the request attributes and sets it in the processor p,
-// handing it routerProcessor (the router-level processor of the same request). This is only called
-// if p is an upstream filter.
-func (s *Server) setBackend(ctx context.Context, p Processor, routerProcessor Processor, isEndpointPicker bool, req *extprocv3.ProcessingRequest) error {
+// newUpstreamProcessor retrieves the backend from the request attributes, creates the upstream-level processor from the
+// config that holds it, and sets the backend in it, handing it routerProcessor (the router-level processor of the same
+// request).
+func (s *Server) newUpstreamProcessor(ctx context.Context, logger *slog.Logger, newProcessor func(*filterapi.RuntimeConfig) (Processor, error), routerProcessor Processor, isEndpointPicker bool, req *extprocv3.ProcessingRequest) (Processor, error) {
 	attributes := req.GetAttributes()["envoy.filters.http.ext_proc"]
 	if attributes == nil || len(attributes.Fields) == 0 { // coverage-ignore
-		return status.Error(codes.Internal, "missing attributes in request")
+		return nil, status.Error(codes.Internal, "missing attributes in request")
 	}
 
 	backendName, err := resolveBackendName(isEndpointPicker, attributes)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	routeName := resolveRouteName(attributes)
 
-	backend, ok := s.config.Backends[backendName]
-	if !ok {
-		return status.Errorf(codes.Internal, "unknown backend: %s", backendName)
+	config, backend, err := s.awaitBackend(ctx, logger, backendName)
+	if err != nil {
+		return nil, err
 	}
-
+	p, err := newProcessor(config)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "cannot create upstream processor: %v", err)
+	}
 	if err := p.SetBackend(ctx, backend, routeName, routerProcessor); err != nil {
-		return status.Errorf(codes.Internal, "cannot set backend: %v", err)
+		return nil, status.Errorf(codes.Internal, "cannot set backend: %v", err)
 	}
-	return nil
+	return p, nil
 }
 
 func resolveBackendName(isEndpointPicker bool, attributes *structpb.Struct) (string, error) {
