@@ -145,11 +145,11 @@ const (
 	// InferencePool's EPP sets it when it picks one rank of a pod serving several behind one port;
 	// vLLM rejects a rank the pod does not run.
 	DataParallelRankHeaderKey = "x-data-parallel-rank"
-	// MirrorDataParallelRankHeaderKey carries the data-parallel rank a mirror pool's EPP picked,
-	// copied from DataParallelRankHeaderKey by the same header_mutation filter as
-	// MirrorEndpointPickerHeaderKey. A primary pool's EPP runs after that filter and writes its
-	// own rank into DataParallelRankHeaderKey, so the request-mirror policy restores the mirror's
-	// rank from this header on the mirrored copy and removes this header from it.
+	// MirrorDataParallelRankHeaderKey carries the data-parallel rank a mirror pool's EPP picked.
+	// The same header_mutation filter as MirrorEndpointPickerHeaderKey moves it here from
+	// DataParallelRankHeaderKey, so a primary pool's EPP, which runs after that filter, starts
+	// without a rank. The request-mirror policy restores the mirror's rank from this header on
+	// the mirrored copy and removes this header from it.
 	MirrorDataParallelRankHeaderKey = "x-bf-mirror-data-parallel-rank"
 	// DefaultEndpointPickerPort is the endpoint-picker Service port assumed when an
 	// InferencePool's endpointPickerRef does not carry an explicit port.

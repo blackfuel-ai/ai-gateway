@@ -1208,18 +1208,19 @@ func Test_patchListenerWithInferencePoolFilters_mirrorPoolWithoutEPP(t *testing.
 	require.Equal(t, "envoy.filters.http.router", hcm.HttpFilters[0].Name)
 }
 
-// Test_buildMirrorEndpointCopyFilter_copiesWithoutRemovingSource: the copy filter strips spoofed
-// mirror headers first, then copies the standard endpoint-picker header and the data-parallel
-// rank header WITHOUT removing either. Both must survive for the mirror's deployment-id-pinned
-// rule, whose cluster keys ORIGINAL_DST on the endpoint header and whose pod reads its rank from
-// the rank header, with no later EPP to re-set them.
-func Test_buildMirrorEndpointCopyFilter_copiesWithoutRemovingSource(t *testing.T) {
+// Test_buildMirrorEndpointCopyFilter_copiesEndpointAndMovesRank: the copy filter strips spoofed
+// mirror headers first. It copies the standard endpoint-picker header WITHOUT removing it: the
+// mirror's deployment-id-pinned rule keys ORIGINAL_DST on it with no later EPP to re-set it. It
+// copies the data-parallel rank header and then removes it, so the primary pool's EPP starts
+// without a rank: a rank it does not set must not reach the primary's pod, whether the mirror
+// EPP or the client set it.
+func Test_buildMirrorEndpointCopyFilter_copiesEndpointAndMovesRank(t *testing.T) {
 	f, err := buildMirrorEndpointCopyFilter()
 	require.NoError(t, err)
 	hm := &header_mutationv3.HeaderMutation{}
 	require.NoError(t, f.GetTypedConfig().UnmarshalTo(hm))
 	muts := hm.GetMutations().GetRequestMutations()
-	require.Len(t, muts, 4)
+	require.Len(t, muts, 5)
 	require.Equal(t, internalapi.MirrorEndpointPickerHeaderKey, muts[0].GetRemove(),
 		"first mutation must strip a client-supplied mirror endpoint header")
 	endpointCopy := muts[1].GetAppend()
@@ -1234,11 +1235,11 @@ func Test_buildMirrorEndpointCopyFilter_copiesWithoutRemovingSource(t *testing.T
 	require.Equal(t, "%REQ("+internalapi.DataParallelRankHeaderKey+")%", rankCopy.GetHeader().GetValue())
 	require.Equal(t, corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD, rankCopy.GetAppendAction())
 	require.False(t, rankCopy.GetKeepEmptyValue(), "a mirror without a rank must get no rank header")
+	require.Equal(t, internalapi.DataParallelRankHeaderKey, muts[4].GetRemove(),
+		"the rank must be removed from the main request after the copy")
 	for _, m := range muts {
 		require.NotEqual(t, internalapi.EndpointPickerHeaderKey, m.GetRemove(),
 			"the standard endpoint-picker header must never be removed")
-		require.NotEqual(t, internalapi.DataParallelRankHeaderKey, m.GetRemove(),
-			"the data-parallel rank header must never be removed from the main request")
 	}
 }
 

@@ -1184,12 +1184,14 @@ func patchMirrorPolicyRankHeaders(route *routev3.Route, leg *mirrorPoolLeg) {
 // mirror pool EPP's selection: it copies the standard endpoint-picker header — which at this
 // position can only hold a mirror pool's pick — into the mirror header, so the shadow clone
 // resolves its ORIGINAL_DST cluster through the mirror header while a primary pool's EPP (which
-// runs after this filter) overwrites the standard header for the real upstream. It copies the
-// data-parallel rank header into the mirror rank header the same way, for the mirror policy to
-// restore on the shadow clone (see patchMirrorPolicyRankHeaders). The filter runs on every route
-// (see patchVirtualHostWithInferencePool for why it is never per-route disabled): on routes
-// without a mirror leg the endpoint header is absent at this position, so that copy is skipped
-// and only spoofed mirror headers get stripped.
+// runs after this filter) overwrites the standard header for the real upstream. It moves the
+// data-parallel rank header into the mirror rank header, for the mirror policy to restore on
+// the shadow clone (see patchMirrorPolicyRankHeaders), and removes it from the request: a
+// primary pool's EPP writes a rank only when it picks one, so a rank left in place would reach
+// the primary's pod whenever its pick has none. The filter runs on every route (see
+// patchVirtualHostWithInferencePool for why it is never per-route disabled): on routes without a
+// mirror leg the endpoint header is absent at this position, so that copy is skipped, and only
+// a client-sent rank and spoofed mirror headers get stripped.
 func buildMirrorEndpointCopyFilter() (*httpconnectionmanagerv3.HttpFilter, error) {
 	hmAny, err := toAny(&header_mutationv3.HeaderMutation{
 		Mutations: &header_mutationv3.Mutations{
@@ -1201,9 +1203,10 @@ func buildMirrorEndpointCopyFilter() (*httpconnectionmanagerv3.HttpFilter, error
 			// the primary pool's EPP overwrites it right after this filter, and on a mirror's
 			// deployment-id-pinned rule (where the mirror pool serves as the rule's primary and
 			// no further EPP runs) it must survive for the rule cluster's ORIGINAL_DST lookup. The
-			// rank header follows the same order and is kept for the same reason: on the pinned
-			// rule it carries the mirror EPP's rank to the mirror pod. Envoy adds no header when
-			// the source is absent, so a mirror EPP that picked no rank yields no mirror rank.
+			// rank header is copied the same way and then removed. On the pinned rule that leaves
+			// the mirror pod without the mirror EPP's rank, and vLLM balances its own ranks.
+			// Envoy adds no header when the source is absent, so a mirror EPP that picked no rank
+			// yields no mirror rank.
 			RequestMutations: []*mutation_rulesv3.HeaderMutation{
 				{
 					Action: &mutation_rulesv3.HeaderMutation_Remove{
@@ -1235,6 +1238,11 @@ func buildMirrorEndpointCopyFilter() (*httpconnectionmanagerv3.HttpFilter, error
 								Value: `%REQ(` + internalapi.DataParallelRankHeaderKey + `)%`,
 							},
 						},
+					},
+				},
+				{
+					Action: &mutation_rulesv3.HeaderMutation_Remove{
+						Remove: internalapi.DataParallelRankHeaderKey,
 					},
 				},
 			},
