@@ -998,9 +998,9 @@ func Test_maybeModifyCluster_inferencePoolMirror(t *testing.T) {
 }
 
 // Test_patchListenerAndVirtualHost_mirrorPool verifies the downstream wiring for a mirror pool:
-// the listener chain gains [mirror-EPP, mirror endpoint copy filter] BEFORE the primary pool's
-// EPP filter (all before the router), and per-route config enables the mirror filters only on
-// the mirror rule's route.
+// the listener chain gains [rank strip filter, mirror-EPP, mirror endpoint copy filter] BEFORE the
+// primary pool's EPP filter (all before the router), and per-route config enables the mirror
+// filters only on the mirror rule's route.
 func Test_patchListenerAndVirtualHost_mirrorPool(t *testing.T) {
 	s, err := New(newFakeClient(), logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false, false)
 	require.NoError(t, err)
@@ -1052,8 +1052,10 @@ func Test_patchListenerAndVirtualHost_mirrorPool(t *testing.T) {
 		}
 		return -1
 	}
+	require.GreaterOrEqual(t, idx(mirrorRankStripFilterName), 0, "rank strip filter missing: %v", names)
 	require.GreaterOrEqual(t, idx(mirrorEPPName), 0, "mirror EPP filter missing: %v", names)
 	require.GreaterOrEqual(t, idx(mirrorEndpointCopyFilterName), 0, "copy filter missing: %v", names)
+	require.Less(t, idx(mirrorRankStripFilterName), idx(mirrorEPPName), "rank strip filter must precede the mirror EPP")
 	require.GreaterOrEqual(t, idx(primaryEPPName), 0, "primary EPP filter missing: %v", names)
 	require.Less(t, idx(mirrorEPPName), idx(mirrorEndpointCopyFilterName), "mirror EPP must precede the copy filter")
 	require.Less(t, idx(mirrorEndpointCopyFilterName), idx(primaryEPPName), "copy filter must precede the primary EPP")
@@ -1241,6 +1243,21 @@ func Test_buildMirrorEndpointCopyFilter_copiesEndpointAndMovesRank(t *testing.T)
 		require.NotEqual(t, internalapi.EndpointPickerHeaderKey, m.GetRemove(),
 			"the standard endpoint-picker header must never be removed")
 	}
+}
+
+// Test_buildMirrorRankStripFilter_removesClientRank: the strip filter runs before every mirror
+// EPP and removes a client-sent rank. The copy filter after the mirror EPPs copies whatever rank
+// it finds into the mirror rank header, and the pool mirror's copy takes that rank, so a client
+// rank left in place would reach a mirror whose EPP picked none.
+func Test_buildMirrorRankStripFilter_removesClientRank(t *testing.T) {
+	f, err := buildMirrorRankStripFilter()
+	require.NoError(t, err)
+	require.Equal(t, mirrorRankStripFilterName, f.GetName())
+	hm := &header_mutationv3.HeaderMutation{}
+	require.NoError(t, f.GetTypedConfig().UnmarshalTo(hm))
+	muts := hm.GetMutations().GetRequestMutations()
+	require.Len(t, muts, 1)
+	require.Equal(t, internalapi.DataParallelRankHeaderKey, muts[0].GetRemove())
 }
 
 // Test_patchVirtualHostWithInferencePool_mirrorPolicyRank: the mirrored copy of a request is
