@@ -141,6 +141,16 @@ const (
 	// shadow clone — which inherits the finalized downstream headers — resolves the mirror
 	// ORIGINAL_DST cluster through this header.
 	MirrorEndpointPickerHeaderKey = "x-bf-mirror-destination-endpoint"
+	// DataParallelRankHeaderKey names the vLLM data-parallel rank that serves a request. An
+	// InferencePool's EPP sets it when it picks one rank of a pod serving several behind one port;
+	// vLLM rejects a rank the pod does not run.
+	DataParallelRankHeaderKey = "x-data-parallel-rank"
+	// MirrorDataParallelRankHeaderKey carries the data-parallel rank a mirror pool's EPP picked,
+	// copied from DataParallelRankHeaderKey by the same header_mutation filter as
+	// MirrorEndpointPickerHeaderKey. A primary pool's EPP runs after that filter and writes its
+	// own rank into DataParallelRankHeaderKey, so the request-mirror policy restores the mirror's
+	// rank from this header on the mirrored copy and removes this header from it.
+	MirrorDataParallelRankHeaderKey = "x-bf-mirror-data-parallel-rank"
 	// DefaultEndpointPickerPort is the endpoint-picker Service port assumed when an
 	// InferencePool's endpointPickerRef does not carry an explicit port.
 	DefaultEndpointPickerPort = 9002
