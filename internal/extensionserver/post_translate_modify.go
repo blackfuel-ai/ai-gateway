@@ -50,6 +50,9 @@ const (
 	// mirrorEndpointCopyFilterName is the downstream header_mutation filter isolating a mirror
 	// pool EPP's endpoint selection into the mirror endpoint-picker header.
 	mirrorEndpointCopyFilterName = "envoy.filters.http.header_mutation/aigateway-mirror-endpoint"
+	// mirrorRankStripFilterName is the downstream header_mutation filter that removes a
+	// client-sent data-parallel rank before any mirror pool EPP runs.
+	mirrorRankStripFilterName = "envoy.filters.http.header_mutation/aigateway-mirror-rank-strip"
 
 	// Metadata Envoy Gateway stamps on the resources it builds, naming the objects each came from.
 	envoyGatewayMetadataNamespace    = "envoy-gateway"
@@ -128,9 +131,10 @@ func (s *Server) PostTranslateModify(ctx context.Context, req *egextension.PostT
 	// Process existing clusters - may add metadata or modify configurations.
 	// mirrorPoolsByRuleCluster collects, per rule cluster name
 	// ("httproute/<ns>/<name>/rule/<i>"), the InferencePool a request-mirror leg of that rule
-	// targets: mirror clusters carry no route metadata, so the listener/vhost patching below
-	// cannot discover mirror pools the way it discovers primary pools.
-	mirrorPoolsByRuleCluster := make(map[string]*gwaiev1.InferencePool)
+	// targets and that leg's cluster: mirror clusters carry no route metadata, so the
+	// listener/vhost patching below cannot discover mirror pools the way it discovers primary
+	// pools.
+	mirrorPoolsByRuleCluster := make(map[string]*mirrorPoolLeg)
 	for _, cluster := range req.Clusters {
 		if err := s.maybeModifyCluster(ctx, cluster, metadataForwardingNamespaces, mirrorPoolsByRuleCluster); err != nil {
 			return nil, fmt.Errorf("failed to modify cluster %s: %w", cluster.Name, err)
@@ -331,7 +335,7 @@ func (s *Server) retrieveAndCacheAIGatewayRoute(ctx context.Context, cache map[c
 //
 // The resulting configuration is similar to the envoy.yaml files in tests/data-plane/.
 // Only clusters with names matching the AIGatewayRoute pattern are modified.
-func (s *Server) maybeModifyCluster(ctx context.Context, cluster *clusterv3.Cluster, metadataForwardingNamespaces []string, mirrorPoolsByRuleCluster map[string]*gwaiev1.InferencePool) error {
+func (s *Server) maybeModifyCluster(ctx context.Context, cluster *clusterv3.Cluster, metadataForwardingNamespaces []string, mirrorPoolsByRuleCluster map[string]*mirrorPoolLeg) error {
 	// Envoy Gateway names mirror backend clusters
 	// "httproute/<ns>/<name>/rule/<ruleIdx>-mirror-<mirrorIdx>". Mirror clusters get
 	// the same ExtProc/header-mutation upstream filters as primary clusters so the
@@ -466,7 +470,7 @@ func (s *Server) maybeModifyCluster(ctx context.Context, cluster *clusterv3.Clus
 				if mirrorPoolsByRuleCluster != nil {
 					ruleClusterName := fmt.Sprintf("httproute/%s/%s/rule/%d",
 						aigwRoute.Namespace, httpRouteName, httpRouteRuleIndex)
-					mirrorPoolsByRuleCluster[ruleClusterName] = mirrorPool
+					mirrorPoolsByRuleCluster[ruleClusterName] = &mirrorPoolLeg{pool: mirrorPool, cluster: cluster.Name}
 				}
 			}
 			if cluster.LoadAssignment != nil {
@@ -802,7 +806,7 @@ func (s *Server) gatewayConfigForGateway(ctx context.Context, gatewayName, gatew
 // 2. Adds endpoint picker (EPP) external processor filters to relevant listeners
 // 3. Configures per-route filters to disable EPP processing for non-InferencePool routes
 // This ensures that only routes targeting InferencePool backends go through the endpoint picker.
-func (s *Server) maybeModifyListenerAndRoutes(listeners []*listenerv3.Listener, routes []*routev3.RouteConfiguration, mirrorPoolsByRuleCluster map[string]*gwaiev1.InferencePool) error {
+func (s *Server) maybeModifyListenerAndRoutes(listeners []*listenerv3.Listener, routes []*routev3.RouteConfiguration, mirrorPoolsByRuleCluster map[string]*mirrorPoolLeg) error {
 	listenerNameToRouteNames := make(map[string][]string)
 	listenerNameToListener := make(map[string]*listenerv3.Listener)
 	for _, listener := range listeners {
@@ -837,11 +841,11 @@ func (s *Server) maybeModifyListenerAndRoutes(listeners []*listenerv3.Listener, 
 					}
 					routeNameToVHRouteNameToInferencePool[routeCfg.Name][route.Name] = pool
 				}
-				if mirrorPool := mirrorPoolForRoute(route, mirrorPoolsByRuleCluster); mirrorPool != nil {
+				if leg := mirrorLegForRoute(route, mirrorPoolsByRuleCluster); leg != nil {
 					if routeNameToVHRouteNameToMirrorPool[routeCfg.Name] == nil {
 						routeNameToVHRouteNameToMirrorPool[routeCfg.Name] = make(map[string]*gwaiev1.InferencePool)
 					}
-					routeNameToVHRouteNameToMirrorPool[routeCfg.Name][route.Name] = mirrorPool
+					routeNameToVHRouteNameToMirrorPool[routeCfg.Name][route.Name] = leg.pool
 				}
 			}
 		}
@@ -950,11 +954,12 @@ func (s *Server) maybeModifyListenerAndRoutes(listeners []*listenerv3.Listener, 
 }
 
 // patchListenerWithInferencePoolFilters adds the necessary HTTP filters to the listener to
-// support InferencePool backends. Mirror pools insert FIRST, followed by one header_mutation
-// filter that copies the mirror EPP's selection from the standard endpoint-picker header into
-// the mirror header, then the primary pools' filters: the shadow clone is created in the router
-// from the finalized downstream headers, so the mirror header must be settled before any
-// primary EPP writes the standard header for the real upstream.
+// support InferencePool backends. A header_mutation filter that removes a client-sent
+// data-parallel rank inserts FIRST (see buildMirrorRankStripFilter), then the mirror pools'
+// filters, then one header_mutation filter that copies the mirror EPP's selection from the
+// standard endpoint-picker header into the mirror header, then the primary pools' filters: the
+// shadow clone is created in the router from the finalized downstream headers, so the mirror
+// header must be settled before any primary EPP writes the standard header for the real upstream.
 //
 // Mirror pool filters are fail-open by construction (buildHTTPFilterForInferencePool): they run
 // inline on the primary request stream, so their failure must never terminate it. The filter is
@@ -1004,6 +1009,14 @@ func (s *Server) patchListenerWithInferencePoolFilters(listener *listenerv3.List
 					continue
 				}
 				poolFilters = append(poolFilters, eppExtProc)
+			}
+		}
+		if len(poolFilters) > 0 && !hasHTTPFilter(httpConManager.HttpFilters, mirrorRankStripFilterName) {
+			stripFilter, serr := buildMirrorRankStripFilter()
+			if serr != nil {
+				s.log.Error(serr, "failed to build mirror rank strip filter")
+			} else {
+				poolFilters = append([]*httpconnectionmanagerv3.HttpFilter{stripFilter}, poolFilters...)
 			}
 		}
 		if len(poolFilters) > 0 && !hasHTTPFilter(httpConManager.HttpFilters, mirrorEndpointCopyFilterName) {
@@ -1073,11 +1086,20 @@ func (s *Server) patchListenerWithInferencePoolFilters(listener *listenerv3.List
 // filter from every real request stream permanently and no shadow clone can ever resolve its
 // ORIGINAL_DST cluster. The same constraint is why EPP filters are activated through
 // ExtProcPerRoute rather than an HCM-level disabled flag.
-func (s *Server) patchVirtualHostWithInferencePool(vh *routev3.VirtualHost, mirrorPoolsByRuleCluster map[string]*gwaiev1.InferencePool) error {
+//
+// Every request-mirror policy also gets the data-parallel rank of its mirrored copy set, see
+// patchMirrorPolicyRankHeaders.
+func (s *Server) patchVirtualHostWithInferencePool(vh *routev3.VirtualHost, mirrorPoolsByRuleCluster map[string]*mirrorPoolLeg) error {
 	for _, route := range vh.Routes {
+		leg := mirrorLegForRoute(route, mirrorPoolsByRuleCluster)
+		patchMirrorPolicyRankHeaders(route, leg)
+		var mirrorPool *gwaiev1.InferencePool
+		if leg != nil {
+			mirrorPool = leg.pool
+		}
 		for _, pool := range []*gwaiev1.InferencePool{
 			getInferencePoolByMetadata(route.Metadata),
-			mirrorPoolForRoute(route, mirrorPoolsByRuleCluster),
+			mirrorPool,
 		} {
 			if pool == nil {
 				continue
@@ -1097,10 +1119,18 @@ func (s *Server) patchVirtualHostWithInferencePool(vh *routev3.VirtualHost, mirr
 	return nil
 }
 
-// mirrorPoolForRoute resolves the InferencePool a route's request-mirror leg targets, keyed by
-// the route action's cluster name (the rule cluster). Weighted-cluster actions are matched on
-// any member cluster.
-func mirrorPoolForRoute(route *routev3.Route, mirrorPoolsByRuleCluster map[string]*gwaiev1.InferencePool) *gwaiev1.InferencePool {
+// mirrorPoolLeg is a rule's request-mirror leg that targets an InferencePool: the pool, and the
+// mirror cluster Envoy Gateway generated for the leg ("<rule cluster>-mirror-<n>"), which is the
+// cluster the route's RequestMirrorPolicy for that leg names.
+type mirrorPoolLeg struct {
+	pool    *gwaiev1.InferencePool
+	cluster string
+}
+
+// mirrorLegForRoute resolves the InferencePool mirror leg of a route's rule, keyed by the route
+// action's cluster name (the rule cluster). Weighted-cluster actions are matched on any member
+// cluster.
+func mirrorLegForRoute(route *routev3.Route, mirrorPoolsByRuleCluster map[string]*mirrorPoolLeg) *mirrorPoolLeg {
 	if len(mirrorPoolsByRuleCluster) == 0 {
 		return nil
 	}
@@ -1113,22 +1143,67 @@ func mirrorPoolForRoute(route *routev3.Route, mirrorPoolsByRuleCluster map[strin
 	}
 	if wc := action.GetWeightedClusters(); wc != nil {
 		for _, c := range wc.Clusters {
-			if pool := mirrorPoolsByRuleCluster[c.Name]; pool != nil {
-				return pool
+			if leg := mirrorPoolsByRuleCluster[c.Name]; leg != nil {
+				return leg
 			}
 		}
 	}
 	return nil
 }
 
+// patchMirrorPolicyRankHeaders sets the data-parallel rank each mirrored copy of the route's
+// requests carries. Envoy builds a mirrored copy from the request headers as they stand after
+// every downstream filter, so without this the copy carries the rank the PRIMARY pool's EPP
+// picked, and a mirror pod that does not run that rank rejects it. The copy is rewritten through
+// the policy's own header mutations, which Envoy evaluates against the copy:
+//   - the pool mirror's copy takes the rank its own EPP picked, which the mirror endpoint copy
+//     filter isolated into the mirror rank header, or no rank when that EPP picked none;
+//   - any other mirror's copy carries no rank: no EPP picked one for it.
+//
+// The mirror rank header is removed from every copy. A policy that already carries these
+// mutations is left as it is.
+func patchMirrorPolicyRankHeaders(route *routev3.Route, leg *mirrorPoolLeg) {
+	for _, policy := range route.GetRoute().GetRequestMirrorPolicies() {
+		if slices.ContainsFunc(policy.RequestHeadersMutations, func(m *mutation_rulesv3.HeaderMutation) bool {
+			return m.GetRemove() == internalapi.MirrorDataParallelRankHeaderKey
+		}) {
+			continue
+		}
+		muts := []*mutation_rulesv3.HeaderMutation{
+			{Action: &mutation_rulesv3.HeaderMutation_Remove{Remove: internalapi.DataParallelRankHeaderKey}},
+		}
+		if leg != nil && policy.GetCluster() == leg.cluster {
+			muts = append(muts, &mutation_rulesv3.HeaderMutation{
+				Action: &mutation_rulesv3.HeaderMutation_Append{
+					Append: &corev3.HeaderValueOption{
+						AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
+						Header: &corev3.HeaderValue{
+							Key:   internalapi.DataParallelRankHeaderKey,
+							Value: `%REQ(` + internalapi.MirrorDataParallelRankHeaderKey + `)%`,
+						},
+					},
+				},
+			})
+		}
+		muts = append(muts, &mutation_rulesv3.HeaderMutation{
+			Action: &mutation_rulesv3.HeaderMutation_Remove{Remove: internalapi.MirrorDataParallelRankHeaderKey},
+		})
+		policy.RequestHeadersMutations = append(policy.RequestHeadersMutations, muts...)
+	}
+}
+
 // buildMirrorEndpointCopyFilter builds the downstream header_mutation filter that isolates a
-// mirror pool EPP's endpoint selection: it copies the standard endpoint-picker header — which
-// at this position can only hold a mirror pool's pick — into the mirror header, so the shadow
-// clone resolves its ORIGINAL_DST cluster through the mirror header while a primary pool's EPP
-// (which runs after this filter) overwrites the standard header for the real upstream. The
-// filter runs on every route (see patchVirtualHostWithInferencePool for why it is never
-// per-route disabled): on routes without a mirror leg the source header is absent at this
-// position, so the copy is skipped and only a spoofed mirror header gets stripped.
+// mirror pool EPP's selection: it copies the standard endpoint-picker header — which at this
+// position can only hold a mirror pool's pick — into the mirror header, so the shadow clone
+// resolves its ORIGINAL_DST cluster through the mirror header while a primary pool's EPP (which
+// runs after this filter) overwrites the standard header for the real upstream. It moves the
+// data-parallel rank header into the mirror rank header, for the mirror policy to restore on
+// the shadow clone (see patchMirrorPolicyRankHeaders), and removes it from the request: a
+// primary pool's EPP writes a rank only when it picks one, so a rank left in place would reach
+// the primary's pod whenever its pick has none. The filter runs on every route (see
+// patchVirtualHostWithInferencePool for why it is never per-route disabled): on routes without a
+// mirror leg neither header is set at this position (the rank strip filter removed a client-sent
+// rank), so both copies are skipped and only spoofed mirror headers get stripped.
 func buildMirrorEndpointCopyFilter() (*httpconnectionmanagerv3.HttpFilter, error) {
 	hmAny, err := toAny(&header_mutationv3.HeaderMutation{
 		Mutations: &header_mutationv3.Mutations{
@@ -1139,7 +1214,11 @@ func buildMirrorEndpointCopyFilter() (*httpconnectionmanagerv3.HttpFilter, error
 			// the mirror header. The standard header is deliberately KEPT: on a catch-all rule
 			// the primary pool's EPP overwrites it right after this filter, and on a mirror's
 			// deployment-id-pinned rule (where the mirror pool serves as the rule's primary and
-			// no further EPP runs) it must survive for the rule cluster's ORIGINAL_DST lookup.
+			// no further EPP runs) it must survive for the rule cluster's ORIGINAL_DST lookup. The
+			// rank header is copied the same way and then removed. On the pinned rule that leaves
+			// the mirror pod without the mirror EPP's rank, and vLLM balances its own ranks.
+			// Envoy adds no header when the source is absent, so a mirror EPP that picked no rank
+			// yields no mirror rank.
 			RequestMutations: []*mutation_rulesv3.HeaderMutation{
 				{
 					Action: &mutation_rulesv3.HeaderMutation_Remove{
@@ -1157,6 +1236,27 @@ func buildMirrorEndpointCopyFilter() (*httpconnectionmanagerv3.HttpFilter, error
 						},
 					},
 				},
+				{
+					Action: &mutation_rulesv3.HeaderMutation_Remove{
+						Remove: internalapi.MirrorDataParallelRankHeaderKey,
+					},
+				},
+				{
+					Action: &mutation_rulesv3.HeaderMutation_Append{
+						Append: &corev3.HeaderValueOption{
+							AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
+							Header: &corev3.HeaderValue{
+								Key:   internalapi.MirrorDataParallelRankHeaderKey,
+								Value: `%REQ(` + internalapi.DataParallelRankHeaderKey + `)%`,
+							},
+						},
+					},
+				},
+				{
+					Action: &mutation_rulesv3.HeaderMutation_Remove{
+						Remove: internalapi.DataParallelRankHeaderKey,
+					},
+				},
 			},
 		},
 	})
@@ -1165,6 +1265,34 @@ func buildMirrorEndpointCopyFilter() (*httpconnectionmanagerv3.HttpFilter, error
 	}
 	return &httpconnectionmanagerv3.HttpFilter{
 		Name:       mirrorEndpointCopyFilterName,
+		ConfigType: &httpconnectionmanagerv3.HttpFilter_TypedConfig{TypedConfig: hmAny},
+	}, nil
+}
+
+// buildMirrorRankStripFilter builds the downstream header_mutation filter that removes a
+// client-sent data-parallel rank. It sits before every mirror pool EPP filter: the mirror endpoint
+// copy filter after them copies whatever rank it finds into the mirror rank header, and the pool
+// mirror's copy takes its rank from there, so a client rank left in place would reach a mirror
+// whose EPP picked none, and a mirror pod that does not run that rank rejects the copy. Like the
+// copy filter it runs on every route of the listener (see patchVirtualHostWithInferencePool for
+// why it is never per-route disabled); it only removes a header no EPP has written yet.
+func buildMirrorRankStripFilter() (*httpconnectionmanagerv3.HttpFilter, error) {
+	hmAny, err := toAny(&header_mutationv3.HeaderMutation{
+		Mutations: &header_mutationv3.Mutations{
+			RequestMutations: []*mutation_rulesv3.HeaderMutation{
+				{
+					Action: &mutation_rulesv3.HeaderMutation_Remove{
+						Remove: internalapi.DataParallelRankHeaderKey,
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal mirror rank strip HeaderMutation to Any: %w", err)
+	}
+	return &httpconnectionmanagerv3.HttpFilter{
+		Name:       mirrorRankStripFilterName,
 		ConfigType: &httpconnectionmanagerv3.HttpFilter_TypedConfig{TypedConfig: hmAny},
 	}, nil
 }

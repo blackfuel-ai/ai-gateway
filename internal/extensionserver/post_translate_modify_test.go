@@ -937,7 +937,7 @@ func Test_maybeModifyCluster_inferencePoolMirror(t *testing.T) {
 			},
 		},
 	}
-	collected := map[string]*gwaiev1.InferencePool{}
+	collected := map[string]*mirrorPoolLeg{}
 	require.NoError(t, s.maybeModifyCluster(t.Context(), mirrorCluster, nil, collected))
 
 	// ORIGINAL_DST keyed on the mirror endpoint-picker header, placeholder endpoints dropped.
@@ -964,7 +964,8 @@ func Test_maybeModifyCluster_inferencePoolMirror(t *testing.T) {
 
 	// The collector maps the rule cluster to the pool for listener/vhost patching.
 	require.Len(t, collected, 1)
-	require.Equal(t, "mirror-pool", collected["httproute/ns/myroute/rule/0"].Name)
+	require.Equal(t, "mirror-pool", collected["httproute/ns/myroute/rule/0"].pool.Name)
+	require.Equal(t, "httproute/ns/myroute/rule/0-mirror-1", collected["httproute/ns/myroute/rule/0"].cluster)
 
 	// The EPP cluster is emitted for the mirror pool, exactly once even when two clusters
 	// reference the same pool.
@@ -988,7 +989,7 @@ func Test_maybeModifyCluster_inferencePoolMirror(t *testing.T) {
 			},
 		},
 	}
-	collected = map[string]*gwaiev1.InferencePool{}
+	collected = map[string]*mirrorPoolLeg{}
 	require.NoError(t, s.maybeModifyCluster(t.Context(), noEPPCluster, nil, collected))
 	require.NotEqual(t, clusterv3.Cluster_ORIGINAL_DST, noEPPCluster.GetType())
 	require.NotNil(t, noEPPCluster.LoadAssignment)
@@ -997,9 +998,9 @@ func Test_maybeModifyCluster_inferencePoolMirror(t *testing.T) {
 }
 
 // Test_patchListenerAndVirtualHost_mirrorPool verifies the downstream wiring for a mirror pool:
-// the listener chain gains [mirror-EPP, mirror endpoint copy filter] BEFORE the primary pool's
-// EPP filter (all before the router), and per-route config enables the mirror filters only on
-// the mirror rule's route.
+// the listener chain gains [rank strip filter, mirror-EPP, mirror endpoint copy filter] BEFORE the
+// primary pool's EPP filter (all before the router), and per-route config enables the mirror
+// filters only on the mirror rule's route.
 func Test_patchListenerAndVirtualHost_mirrorPool(t *testing.T) {
 	s, err := New(newFakeClient(), logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false, false)
 	require.NoError(t, err)
@@ -1051,8 +1052,10 @@ func Test_patchListenerAndVirtualHost_mirrorPool(t *testing.T) {
 		}
 		return -1
 	}
+	require.GreaterOrEqual(t, idx(mirrorRankStripFilterName), 0, "rank strip filter missing: %v", names)
 	require.GreaterOrEqual(t, idx(mirrorEPPName), 0, "mirror EPP filter missing: %v", names)
 	require.GreaterOrEqual(t, idx(mirrorEndpointCopyFilterName), 0, "copy filter missing: %v", names)
+	require.Less(t, idx(mirrorRankStripFilterName), idx(mirrorEPPName), "rank strip filter must precede the mirror EPP")
 	require.GreaterOrEqual(t, idx(primaryEPPName), 0, "primary EPP filter missing: %v", names)
 	require.Less(t, idx(mirrorEPPName), idx(mirrorEndpointCopyFilterName), "mirror EPP must precede the copy filter")
 	require.Less(t, idx(mirrorEndpointCopyFilterName), idx(primaryEPPName), "copy filter must precede the primary EPP")
@@ -1095,7 +1098,7 @@ func Test_patchListenerAndVirtualHost_mirrorPool(t *testing.T) {
 			},
 		},
 	}
-	mirrorMap := map[string]*gwaiev1.InferencePool{mirrorRuleCluster: mirrorPool}
+	mirrorMap := map[string]*mirrorPoolLeg{mirrorRuleCluster: {pool: mirrorPool, cluster: mirrorRuleCluster + "-mirror-1"}}
 	require.NoError(t, s.patchVirtualHostWithInferencePool(vh, mirrorMap))
 
 	mirrorRoute := vh.Routes[0]
@@ -1207,26 +1210,125 @@ func Test_patchListenerWithInferencePoolFilters_mirrorPoolWithoutEPP(t *testing.
 	require.Equal(t, "envoy.filters.http.router", hcm.HttpFilters[0].Name)
 }
 
-// Test_buildMirrorEndpointCopyFilter_copiesWithoutRemovingSource: the copy filter strips a
-// spoofed mirror header first, then copies the standard endpoint-picker header WITHOUT removing
-// it — the standard header must survive for the mirror's deployment-id-pinned rule, whose
-// cluster keys ORIGINAL_DST on it with no later EPP to re-set it.
-func Test_buildMirrorEndpointCopyFilter_copiesWithoutRemovingSource(t *testing.T) {
+// Test_buildMirrorEndpointCopyFilter_copiesEndpointAndMovesRank: the copy filter strips spoofed
+// mirror headers first. It copies the standard endpoint-picker header WITHOUT removing it: the
+// mirror's deployment-id-pinned rule keys ORIGINAL_DST on it with no later EPP to re-set it. It
+// copies the data-parallel rank header and then removes it, so the primary pool's EPP starts
+// without a rank: a rank it does not set must not reach the primary's pod, whether the mirror
+// EPP or the client set it.
+func Test_buildMirrorEndpointCopyFilter_copiesEndpointAndMovesRank(t *testing.T) {
 	f, err := buildMirrorEndpointCopyFilter()
 	require.NoError(t, err)
 	hm := &header_mutationv3.HeaderMutation{}
 	require.NoError(t, f.GetTypedConfig().UnmarshalTo(hm))
 	muts := hm.GetMutations().GetRequestMutations()
-	require.Len(t, muts, 2)
+	require.Len(t, muts, 5)
 	require.Equal(t, internalapi.MirrorEndpointPickerHeaderKey, muts[0].GetRemove(),
-		"first mutation must strip a client-supplied mirror header")
-	appendMut := muts[1].GetAppend()
-	require.NotNil(t, appendMut)
-	require.Equal(t, internalapi.MirrorEndpointPickerHeaderKey, appendMut.GetHeader().GetKey())
+		"first mutation must strip a client-supplied mirror endpoint header")
+	endpointCopy := muts[1].GetAppend()
+	require.NotNil(t, endpointCopy)
+	require.Equal(t, internalapi.MirrorEndpointPickerHeaderKey, endpointCopy.GetHeader().GetKey())
+	require.Equal(t, "%REQ("+internalapi.EndpointPickerHeaderKey+")%", endpointCopy.GetHeader().GetValue())
+	require.Equal(t, internalapi.MirrorDataParallelRankHeaderKey, muts[2].GetRemove(),
+		"a client-supplied mirror rank header must be stripped before the copy")
+	rankCopy := muts[3].GetAppend()
+	require.NotNil(t, rankCopy)
+	require.Equal(t, internalapi.MirrorDataParallelRankHeaderKey, rankCopy.GetHeader().GetKey())
+	require.Equal(t, "%REQ("+internalapi.DataParallelRankHeaderKey+")%", rankCopy.GetHeader().GetValue())
+	require.Equal(t, corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD, rankCopy.GetAppendAction())
+	require.False(t, rankCopy.GetKeepEmptyValue(), "a mirror without a rank must get no rank header")
+	require.Equal(t, internalapi.DataParallelRankHeaderKey, muts[4].GetRemove(),
+		"the rank must be removed from the main request after the copy")
 	for _, m := range muts {
 		require.NotEqual(t, internalapi.EndpointPickerHeaderKey, m.GetRemove(),
 			"the standard endpoint-picker header must never be removed")
 	}
+}
+
+// Test_buildMirrorRankStripFilter_removesClientRank: the strip filter runs before every mirror
+// EPP and removes a client-sent rank. The copy filter after the mirror EPPs copies whatever rank
+// it finds into the mirror rank header, and the pool mirror's copy takes that rank, so a client
+// rank left in place would reach a mirror whose EPP picked none.
+func Test_buildMirrorRankStripFilter_removesClientRank(t *testing.T) {
+	f, err := buildMirrorRankStripFilter()
+	require.NoError(t, err)
+	require.Equal(t, mirrorRankStripFilterName, f.GetName())
+	hm := &header_mutationv3.HeaderMutation{}
+	require.NoError(t, f.GetTypedConfig().UnmarshalTo(hm))
+	muts := hm.GetMutations().GetRequestMutations()
+	require.Len(t, muts, 1)
+	require.Equal(t, internalapi.DataParallelRankHeaderKey, muts[0].GetRemove())
+}
+
+// Test_patchVirtualHostWithInferencePool_mirrorPolicyRank: the mirrored copy of a request is
+// built from the headers the PRIMARY pool's EPP left, rank included. A pool mirror's copy must
+// carry the rank its own EPP picked (isolated by the copy filter), or none; any other mirror's
+// copy carries no rank at all. A route without a mirror policy is left as it is.
+func Test_patchVirtualHostWithInferencePool_mirrorPolicyRank(t *testing.T) {
+	s, err := New(newFakeClient(), logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false, false)
+	require.NoError(t, err)
+
+	mirrorPool := &gwaiev1.InferencePool{
+		ObjectMeta: metav1.ObjectMeta{Name: "mirror-pool", Namespace: "ns"},
+		Spec: gwaiev1.InferencePoolSpec{
+			EndpointPickerRef: &gwaiev1.EndpointPickerRef{Name: "mirror-epp", Port: ptr.To(gwaiev1.Port{Number: 9002})},
+		},
+	}
+	mirrorRuleCluster := "httproute/ns/myroute/rule/0"
+	poolMirrorCluster := mirrorRuleCluster + "-mirror-1"
+	backendMirrorCluster := mirrorRuleCluster + "-mirror-2"
+	routeWithMirrors := func(name, ruleCluster string, mirrorClusters ...string) *routev3.Route {
+		action := &routev3.RouteAction{ClusterSpecifier: &routev3.RouteAction_Cluster{Cluster: ruleCluster}}
+		for _, c := range mirrorClusters {
+			action.RequestMirrorPolicies = append(action.RequestMirrorPolicies,
+				&routev3.RouteAction_RequestMirrorPolicy{Cluster: c})
+		}
+		return &routev3.Route{Name: name, Action: &routev3.Route_Route{Route: action}}
+	}
+	vh := &routev3.VirtualHost{
+		Routes: []*routev3.Route{
+			routeWithMirrors("mirror-rule-route", mirrorRuleCluster, poolMirrorCluster, backendMirrorCluster),
+			routeWithMirrors("backend-mirror-route", "httproute/ns/other/rule/0", "httproute/ns/other/rule/0-mirror-1"),
+			routeWithMirrors("pinned-route", "httproute/ns/myroute/rule/1"),
+		},
+	}
+	mirrorMap := map[string]*mirrorPoolLeg{mirrorRuleCluster: {pool: mirrorPool, cluster: poolMirrorCluster}}
+
+	// The hook may run again over the same route config: the mutations are added once.
+	require.NoError(t, s.patchVirtualHostWithInferencePool(vh, mirrorMap))
+	require.NoError(t, s.patchVirtualHostWithInferencePool(vh, mirrorMap))
+
+	policies := func(r *routev3.Route) []*routev3.RouteAction_RequestMirrorPolicy {
+		return r.GetRoute().GetRequestMirrorPolicies()
+	}
+	removes := func(headers ...string) func(*testing.T, *routev3.RouteAction_RequestMirrorPolicy) {
+		return func(t *testing.T, p *routev3.RouteAction_RequestMirrorPolicy) {
+			muts := p.GetRequestHeadersMutations()
+			require.Len(t, muts, len(headers))
+			for i, h := range headers {
+				require.Equal(t, h, muts[i].GetRemove())
+			}
+		}
+	}
+
+	// Pool mirror: drop the primary's rank, set the mirror's own, drop the carrier header.
+	poolMuts := policies(vh.Routes[0])[0].GetRequestHeadersMutations()
+	require.Len(t, poolMuts, 3)
+	require.Equal(t, internalapi.DataParallelRankHeaderKey, poolMuts[0].GetRemove())
+	set := poolMuts[1].GetAppend()
+	require.NotNil(t, set)
+	require.Equal(t, internalapi.DataParallelRankHeaderKey, set.GetHeader().GetKey())
+	require.Equal(t, "%REQ("+internalapi.MirrorDataParallelRankHeaderKey+")%", set.GetHeader().GetValue())
+	require.Equal(t, corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD, set.GetAppendAction())
+	require.False(t, set.GetKeepEmptyValue(), "a mirror without a rank must get no rank header")
+	require.Equal(t, internalapi.MirrorDataParallelRankHeaderKey, poolMuts[2].GetRemove())
+
+	// A non-pool mirror on the same rule, and a mirror on a rule with no pool mirror: no rank.
+	removes(internalapi.DataParallelRankHeaderKey, internalapi.MirrorDataParallelRankHeaderKey)(t, policies(vh.Routes[0])[1])
+	removes(internalapi.DataParallelRankHeaderKey, internalapi.MirrorDataParallelRankHeaderKey)(t, policies(vh.Routes[1])[0])
+
+	// The mirror's deployment-id-pinned rule carries no mirror policy and is left as it is.
+	require.Empty(t, policies(vh.Routes[2]))
 }
 
 // Test_patchListenerWithInferencePoolFilters_sharedPool: a pool referenced both as a mirror leg
