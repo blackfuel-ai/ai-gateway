@@ -33,6 +33,9 @@ jobs:
     # Skip draft PRs
     if: github.event.pull_request.draft == false
     runs-on: ubuntu-latest
+    # The action stops a review after 90 minutes; the rest covers its setup and
+    # the verdict call, which has no limit of its own.
+    timeout-minutes: 120
     permissions:
       contents: write # post sticky comment + push fixes if asked
       pull-requests: write # post sticky comment + submit PR review
@@ -44,7 +47,7 @@ jobs:
         # Anthropic-compatible API that the action's Claude Code CLI talks to.
         # OPENAI_API_KEY holds a Blackfuel API key for that gateway, not an
         # OpenAI credential; the `openai-*` input names are the action's own.
-        uses: blackfuel-ai/code-review@v1.0.5
+        uses: blackfuel-ai/code-review@8659016cc6f936c330c01511df6968197c7d2a0f # main, merge of #31
         with:
           openai-api-key: ${{ secrets.OPENAI_API_KEY }}
           github-token: ${{ github.token }}
